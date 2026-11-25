@@ -75,6 +75,10 @@ async function ensureSchema(env) {
       date TEXT PRIMARY KEY,
       repaired_at TEXT NOT NULL
     )`),
+    env.DB.prepare(`CREATE TABLE IF NOT EXISTS daily_rum_sampling (
+      date TEXT PRIMARY KEY,
+      sample_interval REAL NOT NULL
+    )`),
     env.DB.prepare(`CREATE TABLE IF NOT EXISTS daily_pages (
       date TEXT NOT NULL,
       host TEXT NOT NULL,
@@ -287,7 +291,7 @@ function shapeR2(site, date, summaryRows, opRows, objectRows, dimRows) {
 // rule counted from. Shared by runDaily and /backfill-rum so a rebuilt night is
 // written exactly the way a live one is. DELETE-then-INSERT per (table, host),
 // in order — see batchInChunks.
-function rumWriteStatements(env, date, traffic, browsers) {
+function rumWriteStatements(env, date, traffic, browsers, interval) {
   const stmts = [];
   for (const { host } of SITES.filter((site) => site.trafficSource !== "zone")) {
     const rec = traffic.get(host) ?? { views: 0, visits: 0, automatedVisits: 0, automatedViews: 0,
@@ -326,6 +330,9 @@ function rumWriteStatements(env, date, traffic, browsers) {
       `INSERT OR REPLACE INTO daily_browser_current (date,browser,newest,evidence) VALUES (?,?,?,?)`
     ).bind(date, b.browser, b.newest, b.evidence));
   }
+  // Last, so a night that dies midway is not recorded as finer than its rows.
+  stmts.push(env.DB.prepare(`INSERT OR REPLACE INTO daily_rum_sampling (date,sample_interval) VALUES (?,?)`)
+    .bind(date, interval));
   return stmts;
 }
 
@@ -346,11 +353,11 @@ async function backfillRum(env, date) {
     .bind(date).first().catch(() => null);
   const until = run?.run_at ?? `${date}T13:00:00.000Z`;
   const since = new Date(new Date(until).getTime() - 24 * 3600 * 1000).toISOString();
-  const { hosts, truncated, sampled, degraded, browsers, segments } = await pullTraffic(env, since, until);
+  const { hosts, truncated, sampled, interval, degraded, browsers, segments } = await pullTraffic(env, since, until);
   // Unlike the nightly run, a repair never writes a sampled answer: it exists to
   // replace a bad night with an exact one, and a sampled re-read is no better.
   if (degraded.length || sampled.length) return { date, written: false, window: [since, until], degraded: [...sampled, ...degraded] };
-  const batches = await batchInChunks(env.DB, rumWriteStatements(env, date, hosts, browsers));
+  const batches = await batchInChunks(env.DB, rumWriteStatements(env, date, hosts, browsers, interval));
   const counted = [...hosts.values()].reduce((sum, rec) => sum + rec.visits, 0);
   const automated = [...hosts.values()].reduce((sum, rec) => sum + rec.automatedVisits, 0);
   return { date, written: true, window: [since, until], counted, automated, batches, truncated, browsers, segments };
@@ -367,7 +374,7 @@ async function runDaily(env, now = new Date()) {
   // 1. Traffic + referrers (Cloudflare Web Analytics)
   // `rumTruncated` names any grouping that filled its row cap. Informational
   // (see `info` below), not a failure: the per-host totals are exact either way.
-  const { hosts: traffic, truncated: rumTruncated, sampled: rumSampled, degraded: rumDegraded, browsers, segments } = await pullTraffic(env, since, until);
+  const { hosts: traffic, truncated: rumTruncated, sampled: rumSampled, interval: rumInterval, degraded: rumDegraded, browsers, segments } = await pullTraffic(env, since, until);
   // Cloudflare answered with a sampled RUM result (counts in multiples of the
   // sample interval, small hosts rounding to zero) and it stayed sampled through
   // the retry budget. That does NOT block the run: the rows are written as
@@ -389,6 +396,14 @@ async function runDaily(env, now = new Date()) {
   // and keep the `rum sampled` note so the 17:00 retry cron still fires. ok stays 1.
   const rumEmpty = !rumSkipped && rumSampled.some((r) => /no rows returned/.test(r));
   if (rumEmpty) traffic.clear();
+  // A sampled answer never replaces a finer one already stored for this date
+  // (2026-11-25: the 17:00 retry, at interval 10000, overwrote a 13:00 pull whose
+  // primary account was exact, and the page showed 30 sessions against ~800).
+  const stored = !rumSkipped && !rumEmpty && rumSampled.length
+    ? await env.DB.prepare(`SELECT sample_interval FROM daily_rum_sampling WHERE date=?`).bind(date).first()
+    : null;
+  const rumKept = Boolean(stored) && stored.sample_interval <= rumInterval;
+  if (rumKept) traffic.clear();
 
   // 1b. Zone-log traffic for hosts with no RUM beacon (trafficSource: "zone").
   // Merged into the same `traffic` map so the rest of this function doesn't
@@ -406,7 +421,7 @@ async function runDaily(env, now = new Date()) {
     }
   }
 
-  const stmts = rumSkipped || rumEmpty ? [] : rumWriteStatements(env, date, traffic, browsers);
+  const stmts = rumSkipped || rumEmpty || rumKept ? [] : rumWriteStatements(env, date, traffic, browsers, rumInterval);
   for (const { host } of SITES.filter((site) => site.trafficSource === "zone")) {
     const rec = traffic.get(host) ?? { views: 0, visits: 0, referrers: new Map(), pages: new Map() };
     const zx = zoneExtra.get(host);
@@ -692,7 +707,8 @@ async function runDaily(env, now = new Date()) {
   const info = [
     ...(truncatedPairHosts.length
       ? [`gsc pairs truncated at ${QUERY_PAGE_ROW_LIMIT} (fell back to a query pull): ${truncatedPairHosts.join(", ")}`] : []),
-    ...(rumSampled.length ? [`rum sampled by Cloudflare, rows ${rumEmpty ? "NOT written (empty answer, last good night kept)" : "written as returned"}: ${rumSampled.join("; ")}`.slice(0, 200)] : []),
+    ...(rumSampled.length ? [`rum sampled by Cloudflare, rows ${rumEmpty ? "NOT written (empty answer, last good night kept)"
+      : rumKept ? "NOT written (coarser than the stored pull, which is kept)" : "written as returned"}: ${rumSampled.join("; ")}`.slice(0, 200)] : []),
     ...(rumTruncated.length ? [`rum rows truncated at ${RUM_ROW_LIMIT}: ${rumTruncated.join(", ")}`] : []),
     // Informational, not a failure: which direct-only desktop segments the
     // second browser rule set aside tonight (see isDirectOnlySegment), so a
@@ -712,7 +728,7 @@ async function runDaily(env, now = new Date()) {
   // byte-for-byte what it was before.
   const dashboard = await loadDashboard(env).catch(() => null);
   const topSignal = (dashboard?.signals ?? []).find((signal) => signal.severity === 1) ?? null;
-  await sendNtfy(env, traffic, totalVisits, gscOk, notes, summary, gscFailedHosts, topSignal, rumSkipped, rumSampled.length > 0);
+  await sendNtfy(env, traffic, totalVisits, gscOk, notes, summary, gscFailedHosts, topSignal, rumSkipped, rumSampled.length > 0, rumKept);
 
   // 5. Persist every computed signal, not just the top one picked out above
   // (spec item 14) — the record item 15's recurrence reads, and what a
@@ -738,7 +754,7 @@ async function runDaily(env, now = new Date()) {
   return { date, totalVisits, humanVisits: summary?.humanVisits ?? null,
     botVisits: summary?.botVisits ?? null, gscOk, gscFailedHosts: [...gscFailedHosts],
     topSignal: topSignal ? { kind: topSignal.kind, host: topSignal.host, headline: topSignal.headline } : null,
-    truncatedPairHosts, rumTruncated, rumSkipped, rumEmpty, rumSampled, r2Buckets, browsers, segments: segments ?? [], notes };
+    truncatedPairHosts, rumTruncated, rumSkipped, rumEmpty, rumKept, rumSampled, r2Buckets, browsers, segments: segments ?? [], notes };
 }
 
 // ---- Nightly pull: Bing Search -> D1 --------------------------------------
@@ -963,7 +979,7 @@ async function summarizeToday(env, date) {
   return { humanVisits, botVisits, perHost, automatedHosts: automated.map(([host]) => host) };
 }
 
-async function sendNtfy(env, traffic, totalVisits, gscOk, notes, summary, gscFailedHosts = new Set(), topSignal = null, rumSkipped = false, rumSampled = false) {
+async function sendNtfy(env, traffic, totalVisits, gscOk, notes, summary, gscFailedHosts = new Set(), topSignal = null, rumSkipped = false, rumSampled = false, rumKept = false) {
   if (!env.NTFY_TOPIC) return;
   const ranked = summary
     ? [...summary.perHost.entries()].sort((a, b) => b[1] - a[1])
@@ -986,6 +1002,7 @@ async function sendNtfy(env, traffic, totalVisits, gscOk, notes, summary, gscFai
   // history, not this window; a sampled one is written but coarse. Say so either
   // way rather than let it read as a quiet day.
   const rumWarn = rumSkipped ? "\n⚠ RUM pull unusable; traffic not updated (retry: npm run refresh)"
+    : rumKept ? "\n⚠ Cloudflare sampled this pull; the finer figures already stored for today are kept"
     : rumSampled ? "\n⚠ Cloudflare sampled the RUM data; counts are coarse until the 17:00 retry (or npm run backfill:rum)" : "";
   const body = `${headline}\n${top}${crawlers}${gscWarn}${rumWarn}${finding}`;
   try {

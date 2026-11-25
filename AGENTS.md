@@ -323,6 +323,11 @@ accounts** (`CF_ACCOUNTS`) to query. Each site maps a CF `host` (the Web Analyti
   page reads `MAX(daily_traffic.date)`, so it keeps showing the last good night), `ok` stays 1, the note reads `rum sampled
   ... rows NOT written` so the 17:00 retry cron still fires. Covered by part 1a'-empty of `write-check.mjs`. Repair by hand
   with `npm run backfill:rum -- --dates <today>`.
+  **Exception (2026-11-25): a sampled answer never replaces a finer one for the same date.** That day the 13:00Z
+  pull had only a secondary account sampled, the 17:00 retry got the primary at interval 10000 and overwrote it, and
+  the page showed 30 sessions against ~800. `pullTraffic` returns the weighted `interval`, `rumWriteStatements`
+  stores it in `daily_rum_sampling`, and `runDaily` sets `rumKept` (no RUM rows written, note reads `NOT written
+  (coarser than the stored pull, which is kept)`) when a sampled pull is no finer than the stored one.
   `degraded` now means only "the browser rules could not run" (no referred sessions to date the current browsers
   from): that still writes no RUM host and is an `ok=0` note. A stored RUM count that is a multiple of 100 or
   1,000, or a RUM host at zero beside a live site, is a sampled night until proven otherwise (grep `runs.note` for

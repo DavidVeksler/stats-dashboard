@@ -152,14 +152,19 @@ export const RUM_SAMPLING_BACKOFF_MS = [5000, 15000, 30000];
 // there is the 2026-10-06 shape (every site zero), not a quiet day.
 export function rumSamplingProblem(rows, expectTraffic) {
   if (!rows.length) return expectTraffic ? "no rows returned" : null;
+  const interval = weightedInterval(rows);
+  return interval > RUM_MAX_SAMPLE_INTERVAL ? `sample interval ${interval.toFixed(1)}` : null;
+}
+
+// Pageview-weighted sample interval of some rows; 1 (exact) when there are none.
+function weightedInterval(rows) {
   let weight = 0, weighted = 0;
   for (const r of rows) {
     const w = Number(r.count) || 0;
     weight += w;
     weighted += w * (Number(r.avg?.sampleInterval) || 1);
   }
-  const interval = weight ? weighted / weight : 1;
-  return interval > RUM_MAX_SAMPLE_INTERVAL ? `sample interval ${interval.toFixed(1)}` : null;
+  return weight ? weighted / weight : 1;
 }
 
 // One aliased request over every account, retried while Cloudflare answers with
@@ -175,14 +180,16 @@ async function rumRequest(env, query, variables, label, judge, budget, backoffMs
       const problem = rumSamplingProblem(judge(acct), i === 0);
       if (problem) sampled.push(`${CF_ACCOUNTS[i].slice(0, 8)}: ${problem}`);
     });
-    if (!sampled.length || budget.left <= 0) return { accounts, sampled };
+    if (!sampled.length || budget.left <= 0) return { accounts, sampled, interval: weightedInterval(accounts.flatMap(judge)) };
     budget.left -= 1;
     await new Promise((r) => setTimeout(r, backoffMs[Math.min(attempt, backoffMs.length - 1)]));
   }
 }
 
 // Pull the last-24h RUM rows from every account and merge by requestHost.
-// Returns { hosts, truncated, sampled, degraded, browsers, segments } where hosts is
+// Returns { hosts, truncated, sampled, interval, degraded, browsers, segments }
+// (interval: the coarser of the two requests' weighted sample intervals, how
+// two reads of one date are compared) where hosts is
 // Map<host, { views, visits, automatedVisits, automatedViews,
 //             referrers: Map<refHost, visits>, pages: Map<path, { views, visits }> }>.
 // visits/views/referrers/pages are COUNTED sessions only (current browsers, see
@@ -227,7 +234,7 @@ export async function pullTraffic(env, startISO, endISO, { retries = RUM_SAMPLIN
     .sort((a, b) => b.evidence - a.evidence);
   // Fail closed: with no evidence there is no newest version, nothing would
   // count, and writing every site at zero is the 2026-10-17 failure in a new shape.
-  if (!current.size) return { hosts, truncated, sampled, degraded: ["no referred sessions to date the current browsers from"], browsers, segments: [] };
+  if (!current.size) return { hosts, truncated, sampled, interval: census.interval, degraded: ["no referred sessions to date the current browsers from"], browsers, segments: [] };
 
   const censusRows = [];
   const segments = [];
@@ -257,7 +264,7 @@ export async function pullTraffic(env, startISO, endISO, { retries = RUM_SAMPLIN
   }
   segments.sort((a, b) => b.visits - a.visits);
   const clauses = countedBrowserClauses(current, censusRows);
-  if (!clauses.length) return { hosts, truncated, sampled, degraded: [], browsers, segments };
+  if (!clauses.length) return { hosts, truncated, sampled, interval: census.interval, degraded: [], browsers, segments };
 
   // 2. Referrers and landing pages, counted sessions only.
   const counted = await rumRequest(env, COUNTED_QUERY(CF_ACCOUNTS),
@@ -293,7 +300,7 @@ export async function pullTraffic(env, startISO, endISO, { retries = RUM_SAMPLIN
     }
   }
 
-  return { hosts, truncated, sampled, degraded: [], browsers, segments };
+  return { hosts, truncated, sampled, interval: Math.max(census.interval, counted.interval), degraded: [], browsers, segments };
 }
 
 // httpRequestsAdaptiveGroups, one dimension per grouping. Kept to a single

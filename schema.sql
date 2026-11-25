@@ -275,6 +275,13 @@ CREATE TABLE IF NOT EXISTS rum_repairs (
   repaired_at TEXT NOT NULL
 );
 
+-- Weighted Cloudflare sample interval of the RUM rows stored for each date (1 =
+-- exact). A sampled pull only replaces them when it is finer.
+CREATE TABLE IF NOT EXISTS daily_rum_sampling (
+  date            TEXT PRIMARY KEY,
+  sample_interval REAL NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS runs (
   run_at TEXT PRIMARY KEY,
   date   TEXT,

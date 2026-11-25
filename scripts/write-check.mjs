@@ -258,7 +258,8 @@ const db = {
     // and an empty database is a valid answer for it.
     stmt.all = async () => ({ results: sql.includes("rum_repairs") ? repairRows : [] });
     // `latestRun` stands in for the newest runs row; null (no row) everywhere else.
-    stmt.first = async () => (sql.includes("FROM runs") ? latestRun : null);
+    stmt.first = async () => (sql.includes("FROM runs") ? latestRun
+      : sql.includes("FROM daily_rum_sampling") ? storedSampling : null);
     stmt.run = async () => { ran.push(stmt); return { success: true }; };
     return stmt;
   },
@@ -268,6 +269,8 @@ const db = {
   },
 };
 let latestRun = null;
+// The sample interval already stored for the date (null = no RUM rows yet).
+let storedSampling = null;
 // Dates the repair query returns (sampled nights not yet in rum_repairs).
 let repairRows = [];
 
@@ -628,9 +631,30 @@ const runBing = async (env) => {
         && SITES.find((site) => site.host === s.binds[1])?.trafficSource === "zone"), true);
     check("...and Search Console data is still written",
       flat.some((s) => s.sql.startsWith("INSERT INTO daily_query_pages")), true);
-    check("...and the stored run row is ok=1 with the sampling noted",
+    check("...and the stored note says the rows were written",
       ran.some((s) => s.sql.includes("INTO runs") && s.binds[2] === 1 && /rum sampled/.test(s.binds[3])), true);
+    check("...with its sample interval recorded",
+      flat.some((s) => s.sql.includes("INTO daily_rum_sampling") && s.binds[1] === 1000), true);
+
+    // 2026-11-25: a coarser retry must not overwrite the finer rows already stored.
+    storedSampling = { sample_interval: 1 };
+    rumInterval = 1000;
+    const kept = await run({ GSC_SA_KEY });
+    check("a sampled pull coarser than the stored one is kept out", kept.result.rumKept, true);
+    check("...writing no RUM rows",
+      kept.flat.some((s) => s.sql.includes("INTO daily_rum_filter") || s.sql.includes("INTO daily_rum_sampling")), false);
+    check("...while zone traffic and Search Console data are still written",
+      kept.flat.some((s) => s.sql.startsWith("INSERT INTO daily_traffic"))
+        && kept.flat.some((s) => s.sql.startsWith("INSERT INTO daily_query_pages")), true);
+    check("...and the note keeps `rum sampled` so the repair cron revisits the night",
+      ran.some((s) => s.sql.includes("INTO runs") && /rum sampled.*NOT written \(coarser/.test(s.binds[3])), true);
+
+    storedSampling = { sample_interval: 10000 };
+    const finer = await run({ GSC_SA_KEY });
+    check("a sampled pull finer than the stored one replaces it",
+      !finer.result.rumKept && finer.flat.some((s) => s.sql.includes("INTO daily_rum_filter")), true);
   } finally {
+    storedSampling = null;
     rumInterval = 1;
     globalThis.setTimeout = realTimeout;
   }
