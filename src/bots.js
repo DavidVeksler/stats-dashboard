@@ -190,8 +190,9 @@ export function countedBrowserClauses(current, censusRows) {
 // daily_rum_filter marker, unless `rum_repairs` says it has since been re-read.
 // This is an audited list, not a rule: do not add a night because its total looks
 // odd, only after reading its segments. Cloudflare coarsens old RUM data, so the
-// November and early December nights cannot be rebuilt.
-export const MISCOUNTED_NIGHTS = new Set(["2026-11-05", "2026-11-27", "2026-11-30", "2026-12-08", "2026-12-10", "2026-12-18"]);
+// November and early December nights cannot be rebuilt. 2026-12-18 was on this list
+// until it was re-read exactly on 2026-12-25 (505 sessions, had been 64).
+export const MISCOUNTED_NIGHTS = new Set(["2026-11-05", "2026-11-27", "2026-11-30", "2026-12-08", "2026-12-10"]);
 
 // Nights stored as sampled before `daily_rum_sampling` existed (it starts 2026-11-25)
 // and never repaired, from their run notes. The history is closed: do not add to it.
