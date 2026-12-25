@@ -81,13 +81,13 @@ async function querySearchAnalytics(token, siteUrl, start, end, dimensions, rowL
   return body.rows ?? [];
 }
 
-// Aggregate totals for the window. Kept separate from ranked query/page rows
-// as its own Search Console request, ONLY for the case that separation exists
-// for: a `queryKeywords` pull that came back truncated at KEYWORD_ROW_LIMIT,
-// where summing the stored rows would under-count. When the pull is NOT
-// truncated, callers should use `summarizeKeywordRows` on those rows instead
-// of calling this — see the comment there for why that is exact, not an
-// approximation, and why it exists (the Worker's own subrequest budget).
+// Aggregate totals for the window: its own dimensionless request, for every site,
+// every night. Never derive this by summing query rows. Search Console omits
+// anonymized queries from any request carrying the `query` dimension, so a sum over
+// query rows is short by however much of the site's traffic is anonymized. Until
+// 2026-12-24 it was derived that way to save a subrequest, and walletrecovery.info
+// showed 25 clicks while its own top eight pages had 58; across the estate at least
+// 85 clicks of 452 were missing.
 export async function querySearchSummary(token, siteUrl, start, end, pageFilter = null) {
   const rows = await querySearchAnalytics(token, siteUrl, start, end, [], 1, pageFilter);
   const row = rows[0] ?? {};
@@ -96,35 +96,6 @@ export async function querySearchSummary(token, siteUrl, start, end, pageFilter 
     impressions: row.impressions ?? 0,
     ctr: row.ctr ?? 0,
     position: row.position ?? 0,
-  };
-}
-
-// Derive the same shape `querySearchSummary` returns, from `queryKeywords`
-// rows already pulled for the same window — no extra Search Console request.
-// Only valid when those rows are NOT truncated (rows.length < the rowLimit
-// they were requested with): in that case they already ARE the whole
-// per-query corpus for the window, so summing clicks/impressions and taking
-// the impression-weighted mean position exactly reproduces what a separate
-// dimensionless query would return (GSC's own `position` is itself an
-// impression-weighted average — see the Search API reference). Call
-// `querySearchSummary` instead when the pull came back truncated.
-//
-// Why this exists: 12 sites x 3 GSC calls (keywords, pages, summary) a night,
-// plus the RUM/zone/forum pulls, was landing the Worker's single invocation
-// right at Cloudflare's subrequest ceiling — vellum.capital, last in SITES,
-// lost its summary call to "Too many subrequests by single Worker invocation"
-// on 2026-08-26 even though its own GSC pull (9 rows, nowhere near
-// KEYWORD_ROW_LIMIT) succeeded. Every site currently stores well under the
-// limit, so this removes one GSC call per site per night with no loss of
-// accuracy, not just for vellum.capital.
-export function summarizeKeywordRows(rows) {
-  const clicks = rows.reduce((sum, r) => sum + r.clicks, 0);
-  const impressions = rows.reduce((sum, r) => sum + r.impressions, 0);
-  return {
-    clicks,
-    impressions,
-    ctr: impressions > 0 ? clicks / impressions : 0,
-    position: impressions > 0 ? rows.reduce((sum, r) => sum + r.position * r.impressions, 0) / impressions : 0,
   };
 }
 
@@ -157,11 +128,11 @@ export function summarizeKeywordRows(rows) {
 // floor, not a cap that needs raising again.
 export const KEYWORD_ROW_LIMIT = 500;
 
-// The plain query-dimension pull. Since spec item 17 this is the FALLBACK, not
-// the nightly path: `runDaily` asks for query+page pairs (`queryQueryPages`) and
-// derives the per-query rows from them (`summarizeQueryPages`), and only calls
-// this when that pair pull came back truncated at QUERY_PAGE_ROW_LIMIT — the one
-// case where the derived rows would be incomplete.
+// The plain query-dimension pull, and the source of `daily_keywords`. Without a
+// page filter Google aggregates it BY PROPERTY: one search is one impression however
+// many of the site's pages it showed. With a page filter Google can only aggregate
+// by page, the same counting as the pairs below, so runDaily derives those hosts'
+// rows from the pairs instead of asking twice.
 export async function queryKeywords(token, siteUrl, start, end, rowLimit = KEYWORD_ROW_LIMIT, pageFilter = null) {
   const rows = await querySearchAnalytics(token, siteUrl, start, end, ["query"], rowLimit, pageFilter);
   return rows.map((r) => ({
@@ -221,18 +192,12 @@ export async function queryQueryPages(token, siteUrl, start, end, rowLimit = QUE
   }));
 }
 
-// Derive the per-query rows `queryKeywords` would have returned, from the
-// query+page pairs already pulled for the same window — no extra request.
-//
-// Exact, not an approximation, on the same argument as `summarizeKeywordRows`:
-// when the pair pull is NOT truncated (pairs.length < the rowLimit it was
-// requested with), the pairs are the whole (query, page) corpus for the window,
-// so summing a query's clicks and impressions across its pages and taking the
-// impression-weighted mean of its per-page positions reproduces what Google's
-// own ["query"] aggregation computes (its `position` is impression-weighted —
-// Search API reference). And it is the SAME POPULATION: both request shapes omit
-// anonymized queries, so a row here means exactly what a `daily_keywords` row
-// always meant. Call `queryKeywords` instead when the pull came back truncated.
+// Per-query rows summed from the query+page pairs. Clicks are exact (a click lands
+// on one page). IMPRESSIONS ARE PER PAGE, not per search: one search showing nine of
+// the site's pages adds nine. That is what put "freecapitalists" at 273 impressions
+// and 2.9% CTR at position 1.1, and an "Act today" on a homepage earning about 17%.
+// Used only for page-filtered hosts, where Google offers nothing better; every reader
+// goes through countSearches (opportunities.js), which corrects for it.
 //
 // Sorted by clicks then impressions, descending, matching Google's own default
 // row order so "the top of the list" keeps meaning the same thing either way.

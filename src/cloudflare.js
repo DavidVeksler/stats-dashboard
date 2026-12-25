@@ -38,11 +38,15 @@ ${accounts.map((account, i) => `    a${i}: accounts(filter: { accountTag: "${acc
         dimensions { requestHost userAgentBrowser browserVersion userAgentOS }
       }
       censusDirect: rumPageloadEventsAdaptiveGroups(filter: $direct, limit: ${RUM_ROW_LIMIT}, orderBy: [count_DESC]) {
+        count
         sum { visits }
+        avg { sampleInterval }
         dimensions { requestHost userAgentBrowser browserVersion userAgentOS }
       }
       evidence: rumPageloadEventsAdaptiveGroups(filter: $evidence, limit: ${RUM_ROW_LIMIT}, orderBy: [sum_visits_DESC]) {
+        count
         sum { visits }
+        avg { sampleInterval }
         dimensions { userAgentBrowser browserVersion }
       }
     }`).join("\n")}
@@ -167,8 +171,64 @@ function weightedInterval(rows) {
   return weight ? weighted / weight : 1;
 }
 
+// The census request is three aliases, and Cloudflare samples each separately.
+// Judging only `census` let two kinds of bad night through marked exact:
+// - `censusDirect` coarse or empty: every segment reads 0% direct, so rule 2
+//   (isDirectOnlySegment) flags nothing and the crawler is counted. That stored
+//   3,072 crawler sessions on forum.freecapitalists.org on 2026-12-10, and the
+//   same on 2026-11-05, 11-27 and 12-08.
+// - `evidence` nearly empty: families go missing from currentBrowsers and their
+//   real visitors are dropped. On 2026-12-18 it named only ChromeMobile, and the
+//   estate stored 64 sessions against a usual ~480.
+// `evidence` spans EVIDENCE_DAYS, which Cloudflare routinely serves at 1-in-10,
+// and that is still plenty to date a browser. So it is judged on how many sessions
+// were actually OBSERVED (visits / interval), not on the interval itself.
+// Healthy nights have been dated correctly from as few as 12 observed sessions; the
+// broken ones (2026-11-05, 11-30, 12-18) had 1.
+export const EVIDENCE_MIN_OBSERVED = 10;
+// Stored as the night's interval when a needed answer came back empty, so a later
+// exact or merely coarse pull always replaces it.
+const EMPTY_ANSWER_INTERVAL = 1e6;
+
+// Returns { problems, interval } for one account's census answer. An empty
+// `census` is reported in rumSamplingProblem's own words, which runDaily matches
+// on ("no rows returned") to refuse the write; the wording below must not.
+export function censusSamplingProblems(acct, expectTraffic) {
+  const census = acct.census ?? [], direct = acct.censusDirect ?? [], evidence = acct.evidence ?? [];
+  const problems = [];
+  let interval = weightedInterval(census);
+  const main = rumSamplingProblem(census, expectTraffic);
+  if (main) problems.push(main);
+  if (census.length) {
+    if (!direct.length && expectTraffic) {
+      problems.push("direct sessions missing");
+      interval = Math.max(interval, EMPTY_ANSWER_INTERVAL);
+    } else if (weightedInterval(direct) > RUM_MAX_SAMPLE_INTERVAL) {
+      const coarse = weightedInterval(direct);
+      if (!main) problems.push(`direct sessions sample interval ${coarse.toFixed(1)}`);
+      interval = Math.max(interval, coarse);
+    }
+  }
+  if (expectTraffic) {
+    const observed = evidence.reduce((sum, r) =>
+      sum + Number(r.sum?.visits || 0) / (Number(r.avg?.sampleInterval) || 1), 0);
+    if (observed < EVIDENCE_MIN_OBSERVED) {
+      problems.push(`browser evidence too thin (${Math.round(observed)} sessions observed)`);
+      interval = Math.max(interval, evidence.length ? weightedInterval(evidence) : EMPTY_ANSWER_INTERVAL,
+        RUM_MAX_SAMPLE_INTERVAL + 0.5);
+    }
+  }
+  return { problems, interval };
+}
+
+// The counted request's headline grouping, in the same shape.
+const countedSamplingProblems = (acct, expectTraffic) => {
+  const problem = rumSamplingProblem(acct.refs ?? [], expectTraffic);
+  return { problems: problem ? [problem] : [], interval: weightedInterval(acct.refs ?? []) };
+};
+
 // One aliased request over every account, retried while Cloudflare answers with
-// a sampled result. `judge(account)` returns the rows the sampling guard weighs.
+// a sampled result. `judge(account, expectTraffic)` returns { problems, interval }.
 // Retries come out of the shared `budget` ({ left }) so one pullTraffic call
 // spends at most RUM_SAMPLING_RETRIES extra subrequests across both requests.
 async function rumRequest(env, query, variables, label, judge, budget, backoffMs) {
@@ -176,11 +236,15 @@ async function rumRequest(env, query, variables, label, judge, budget, backoffMs
     const body = await gqlPost(env, { query, variables }, label);
     const accounts = CF_ACCOUNTS.map((_, i) => body.data?.viewer?.[`a${i}`]?.[0] ?? {});
     const sampled = [];
+    let interval = 1;
     accounts.forEach((acct, i) => {
-      const problem = rumSamplingProblem(judge(acct), i === 0);
-      if (problem) sampled.push(`${CF_ACCOUNTS[i].slice(0, 8)}: ${problem}`);
+      const verdict = judge(acct, i === 0);
+      for (const problem of verdict.problems) sampled.push(`${CF_ACCOUNTS[i].slice(0, 8)}: ${problem}`);
+      // The coarsest account, not a blend: a flood host's exact rows in one
+      // account must not average away another account's 1-in-10 answer.
+      interval = Math.max(interval, verdict.interval);
     });
-    if (!sampled.length || budget.left <= 0) return { accounts, sampled, interval: weightedInterval(accounts.flatMap(judge)) };
+    if (!sampled.length || budget.left <= 0) return { accounts, sampled, interval };
     budget.left -= 1;
     await new Promise((r) => setTimeout(r, backoffMs[Math.min(attempt, backoffMs.length - 1)]));
   }
@@ -244,7 +308,7 @@ export async function pullTraffic(env, startISO, endISO, { retries = RUM_SAMPLIN
 
   // 1. Census + evidence.
   const census = await rumRequest(env, CENSUS_QUERY(CF_ACCOUNTS), { filter, direct: { ...filter, refererHost: "" }, evidence }, "RUM census",
-    (acct) => acct.census ?? [], budget, backoffMs);
+    censusSamplingProblems, budget, backoffMs);
   sampled.push(...census.sampled);
   noteTruncation(census.accounts, ["census", "censusDirect", "evidence"]);
   const current = currentBrowsers(census.accounts.flatMap((acct) => (acct.evidence ?? []).map((g) => ({
@@ -295,7 +359,7 @@ export async function pullTraffic(env, startISO, endISO, { retries = RUM_SAMPLIN
   // 2. Referrers and landing pages, counted sessions only.
   const counted = await rumRequest(env, COUNTED_QUERY(CF_ACCOUNTS),
     { filter: { ...filter, AND: [...(filter.AND ?? []), { OR: clauses }, ...segmentExclusions(segments)] } }, "RUM counted",
-    (acct) => acct.refs ?? [], budget, backoffMs);
+    countedSamplingProblems, budget, backoffMs);
   sampled.push(...counted.sampled);
   noteTruncation(counted.accounts, ["refs", "pages"]);
   for (const [i, acct] of counted.accounts.entries()) {

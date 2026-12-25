@@ -155,7 +155,8 @@ constants. It used to exist twice, over different row sets, so the headline coun
 visible badges with no way to tell that from a bug.
 
 **Every KPI tile carries a comparator**, built in `loadDashboard` from history it has already read —
-`totals.trend` holds the 14-day means, and no new query was added for any of them. A number that
+`totals.trend` holds 14-day **medians** for sessions, pageviews, search and AI (one crawler night of 4,244
+had pulled the mean to 753 against a usual ~490) and 14-snapshot means for Google, and no new query was added for any of them. A number that
 answers none of *is this normal? / what changed? / what do I do?* is decoration, so a bare figure on
 a tile is a bug, not a style choice.
 
@@ -375,7 +376,7 @@ accounts** (`CF_ACCOUNTS`) to query. Each site maps a CF `host` (the Web Analyti
   send no `Referer` (they land in Direct), and Google AI Overviews / Copilot in Bing pass
   `google.`/`bing.` referers, indistinguishable from search, so this only ever catches a fraction of
   AI-driven traffic. The **AI referrals** tile (`totals.ai`, `aiTile` in `render.js`) reports it as
-  labelled floor, by engine, with previous-period delta and 14-day mean (`trend.aiPerDay`). Unlike
+  labelled floor, by engine, with previous-period delta and 14-day median (`trend.aiPerDay`). Unlike
   `internal`, the referer host IS stored, so the tile's read (`aiRefsQuery` in `loadDashboard`)
   **matches on the referer host via `aiEngineOf`, not on `kind`**: an engine added to the list counts
   retroactively on the tile, while the per-row badge stays frozen. The `ai-referral-rise` signal still
@@ -455,34 +456,44 @@ accounts** (`CF_ACCOUNTS`) to query. Each site maps a CF `host` (the Web Analyti
   500), so nothing may assume a fixed count; and the median-position tile now sees the deep tail,
   which is what `POSITION_MIN_IMPRESSIONS` is for — the median got worse and more honest, it did not
   regress. Do **not** "fix" a surviving `thin sample` label by moving `THIN_SAMPLE_SHARE`.
-- **`daily_keywords` is DERIVED from `daily_query_pages`; `daily_pages` is NOT, and must not be.** Since
-  spec item 17 (2026-09-18) the nightly GSC request per site is `dimensions: ["query", "page"]`
-  (`queryQueryPages`, capped at `QUERY_PAGE_ROW_LIMIT`, 1,000 pairs), stored as-is in
-  `daily_query_pages`, and the per-query rows are summed from it by `summarizeQueryPages` — exact when
-  the pull is untruncated, on the same argument as `summarizeKeywordRows`, and **the same population**:
-  both a `["query"]` and a `["query","page"]` request omit Google's anonymized queries. A `["page"]`
-  request does *not* omit them, so summing the pairs per page would under-count every page by its
-  anonymized share; `queryPages` therefore stays a separate call, and any per-page figure computed
-  from the pairs (`site.pageOpportunities`, `site.cannibalized`) is labelled `over stored queries` and
-  is **never printed on one line with a `daily_pages` figure for the same page** — different
-  populations, same rule as the Search CTR tile's two sides. Consequences: (1) the request count per
-  site is unchanged (pairs + pages, summary derived), which matters because **`runDaily` sits at 47 of
-  50 subrequests** — `write-check.mjs` now counts every fetch and asserts `<= 50`, and prints the
-  breakdown under `--verbose`; (2) when a site's pairs come back truncated at exactly
-  `QUERY_PAGE_ROW_LIMIT`, `runDaily` falls back to the old `["query"]` request for that host (one extra
-  call, that host only), reports it in the `runs` note as `gsc pairs truncated …` **without** marking
-  the run failed (a note would trip the severity-1 `stale-pipeline` signal, and a site outgrowing a
-  cap is not a pipeline failure) and returns `truncatedPairHosts` from `/run` — check that after the
-  first live pull and tune the cap from the measured pair counts, not by guessing; (3) a query with no
-  stored pair (pre-item-17 rows, or one cut by the cap) simply carries `page: null`, and every
-  consumer (the badge's page link, the two search signals' action text, the per-page lists) falls back
-  to the page-less form rather than guessing a page. The page is attached **beside** the classifier's
-  verdict in `loadDashboard` (`attachPages`), never used to make it, so a badge and a `Pages to fix`
-  entry cannot disagree about a query. `query-cannibalization` (a query with `>=
-  CANNIBAL_MIN_IMPRESSIONS` stored impressions split across two or more pages each holding `>=
-  CANNIBAL_MIN_SHARE`) starts at **severity 3** on purpose: it has never been run against live data
-  and its advice — merge two pages — is the most destructive on the page. Promote it to 2 only after a
-  real case has been confirmed by eye.
+- **Google totals and query rows are asked for, never derived (changed 2026-12-24).** Each GSC property costs
+  four requests a night, three on a page-filtered host:
+  1. `querySearchSummary` (no dimensions): the only source of `daily_search_summary`. Any request with a `query`
+     dimension omits anonymized queries, so summing query rows is short. The old derivation showed
+     walletrecovery.info at 25 clicks while its own top eight pages had 58.
+  2. `queryKeywords` (`["query"]`): `daily_keywords`. Google counts it by property: one search is one
+     impression however many of the site's pages it showed.
+  3. `queryQueryPages` (`["query","page"]`, cap `QUERY_PAGE_ROW_LIMIT`): `daily_query_pages`, used only to say which
+     page ranks. It counts one impression **per page shown**, so never sum it into a query's impressions: that put
+     "freecapitalists" at 273 impressions (nine pages) when the homepage had 47. A truncated pull is reported as
+     `gsc pairs truncated ... (page shares incomplete)`, not as a failure.
+  4. `queryPages` (`["page"]`): `daily_pages`. Includes anonymized queries, so it is a different population from the
+     pairs. Per-page figures computed from pairs (`site.pageOpportunities`, `site.cannibalized`) are labelled
+     `over stored queries` and never share a line with a `daily_pages` figure.
+  **Page-filtered hosts (`gscPageFilter`) are the exception to 2:** Google can only count a filtered request by
+  page, so their rows come from the pairs (`summarizeQueryPages`). `countSearches` (`src/opportunities.js`) corrects
+  those rows, and every snapshot before `SEARCH_TOTALS_SINCE` (2026-12-25), on read: where a query's impressions equal the sum over
+  several pages, it uses the leading page's count. That is a floor on searches. Old rows are not rewritten, and
+  snapshots either side of that date are never averaged together.
+  A query with no stored pair carries `page: null` and consumers fall back to the page-less form. The page is
+  attached **beside** the classifier's verdict (`attachPages`), never used to make it. `query-cannibalization` stays at
+  **severity 3**: merging pages is the most destructive advice here. Promote it only after a real case is confirmed.
+- **Search backlog does not escalate.** `BACKLOG_KINDS` (`src/signals.js`: snippet-gap, rank-gap,
+  query-cannibalization) stay at their own severity however long they repeat, and sort below same-severity
+  signals about a change or a fault. Everything else still goes up one level at 3 nights running. The streak is
+  counted over a fixed `RECURRENCE_DAYS` (60), shown as `60+` at the cap; it used to follow the period toggle.
+  `isNonSearchQuery` keeps `site:`-style lookups and pasted prompts (over 100 characters) out of both classes.
+- **Every alias of the RUM census is judged (`censusSamplingProblems`, 2026-12-24).** Cloudflare samples each alias
+  separately, and only `census` used to be checked. Missing or coarse `censusDirect` makes every segment read as
+  0% direct, so the direct-only rule sets nothing aside and a crawler is counted. A nearly empty `evidence`
+  (under `EVIDENCE_MIN_OBSERVED` sessions actually observed) drops real visitors because their browser is not
+  recognised. Both now retry, then flag the night `rum sampled`, so the repair cron re-reads it. Nights stored
+  before this are in `MISCOUNTED_NIGHTS` (`src/bots.js`), an audited list the page leaves out until `rum_repairs`
+  shows a re-read. It is not a per-day verdict: add a night only after reading its segments, never because its total looks odd.
+- **Sampled nights are announced and never compared.** `totals.sampledNights` comes from `daily_rum_sampling`
+  (interval above `RUM_MAX_SAMPLE_INTERVAL`), not from the run note, which keeps its text after a repair. The page
+  shows a warning, and no RUM delta is computed when either period holds a sampled night. The headline and AI
+  deltas also need every RUM site to have equal counted nights on both sides, the rule each card already had.
 - **The Worker's own subrequest budget is a real ceiling, and it was already close.** One `runDaily`
   invocation makes 2 (RUM: census + counted, every account aliased into each, since 2026-10-29; it was one
   per `CF_ACCOUNTS`) + 1 per zone host (one aliased request since
@@ -491,12 +502,8 @@ accounts** (`CF_ACCOUNTS`) to query. Each site maps a CF `host` (the Web Analyti
   12 GSC sites that is up to 36 GSC calls alone. On 2026-08-26 vellum.capital, last in `SITES`, lost its
   summary call to Cloudflare's own `Too many subrequests by single Worker invocation` error, even though
   its keyword and page calls (earlier in the loop) succeeded — a site's data can go missing from being
-  late in the array, not from anything wrong with that site. The fix: `runDaily` now calls
-  `querySearchSummary` (a 3rd GSC request) only when `queryKeywords` came back **truncated** at
-  `KEYWORD_ROW_LIMIT`; otherwise it derives the identical shape from the already-pulled keyword rows via
-  `summarizeKeywordRows` (`src/gsc.js`) — exact, not an approximation, because an untruncated pull already
-  is the whole per-query corpus for the window. Every site currently stores well under the limit, so this
-  removes ~1 GSC call per site per night. **Update 2026-11-12: the ceiling is no longer 50.** The account is on Workers Paid (`workers_paid` subscription, `/workers/standard` true), and `wrangler.jsonc` now sets `limits.subrequests: 200`; `SUBREQUEST_LIMIT` in `scripts/write-check.mjs` must equal it. With 22 `gsc` properties `runDaily` is 52 fetches (`node scripts/write-check.mjs --verbose`), and it costs 2 more per Search Console site added. The paragraph below describes the old 50 ceiling and is kept for the reasoning. **Re-counted 2026-11-11 with 20 `gsc` properties: 2 RUM + 1 zone + 1 R2
+  late in the array, not from anything wrong with that site. The first fix derived the summary from the keyword rows; that was wrong and was
+  removed 2026-12-24 (see the Google totals note above). **Update 2026-11-12: the ceiling is no longer 50.** The account is on Workers Paid (`workers_paid` subscription, `/workers/standard` true), and `wrangler.jsonc` now sets `limits.subrequests: 200`; `SUBREQUEST_LIMIT` in `scripts/write-check.mjs` must equal it. With 22 `gsc` properties `runDaily` is 90 fetches (`node scripts/write-check.mjs --verbose`), and it costs 4 more per Search Console site added (3 if page-filtered). The paragraph below describes the old 50 ceiling and is kept for the reasoning. **Re-counted 2026-11-11 with 20 `gsc` properties: 2 RUM + 1 zone + 1 R2
   + 1 token + 40 GSC + 2 forums + 1 ntfy was 48 of 50** — then no new per-site fetch fit in `runDaily`
   at all; anything new either changes what an existing call asks for or runs as its own invocation (spec
   items 17 and 18 are shaped by exactly this). If the estate grows enough that this stops being enough

@@ -125,6 +125,7 @@ let failR2 = false;
 let rumInterval = 1;
 let rumCensusVisits = 20; // counted sessions per host as the census reports them
 let rumCountedInterval = null; // the counted request's own interval; null = same as rumInterval
+let rumNoDirect = false; // the 2026-12-10 shape: census exact, direct rows missing
 let rumEmptyCensus = false; // the 2026-11-08 shape: evidence present, census rows empty
 let rumRequests = 0;
 // The filter the last counted RUM request carried, for the second-rule checks.
@@ -198,7 +199,7 @@ globalThis.fetch = async (input, init = {}) => {
         // on a current browser, which the second rule must set aside.
         const crawlerSegment = { requestHost: rum[0].host, userAgentBrowser: "Chrome", browserVersion: "156", userAgentOS: "Linux" };
         return json({ data: { viewer: { ...empty, a0: [{
-          censusDirect: [{ sum: { visits: 300 }, dimensions: crawlerSegment }],
+          censusDirect: rumNoDirect ? [] : [{ sum: { visits: 300 }, dimensions: crawlerSegment }],
           census: rumEmptyCensus ? [] : [{ count: 300, sum: { visits: 300 }, avg: { sampleInterval: rumInterval }, dimensions: crawlerSegment },
             ...rum.flatMap((s) => [
             { count: rumCensusVisits * 2, sum: { visits: rumCensusVisits }, avg: { sampleInterval: rumInterval },
@@ -319,24 +320,33 @@ const runBing = async (env) => {
   check("Google is asked for query+page pairs at the pair row limit",
     [...new Set(pairRowLimits)].join(","), String(QUERY_PAGE_ROW_LIMIT));
   check("...for every property with a Search Console site", pairRowLimits.length, GSC_SITES.length);
-  check("...and the plain query request is not made when the pairs are complete", keywordRowLimits.length, 0);
-  check("...nor is the separate summary request (derived from the untruncated pull)",
-    fetchLog.filter((h) => h === "searchconsole.googleapis.com").length, GSC_SITES.length * 2);
+  const filtered = GSC_SITES.filter((s) => s.gscPageFilter), whole = GSC_SITES.filter((s) => !s.gscPageFilter);
+  check("...and per-query rows are asked for separately, except on page-filtered hosts",
+    keywordRowLimits.length, whole.length);
+  check("...with Google's own totals requested for every property",
+    fetchLog.filter((h) => h === "searchconsole.googleapis.com").length, GSC_SITES.length * 3 + whole.length);
+  check("...and stored as Google gave them, not summed from query rows",
+    flat.filter((s) => s.sql.startsWith("INSERT INTO daily_search_summary")).every((s) => s.binds.includes(2250)), true);
   check("...and no host is reported truncated", result.truncatedPairHosts.length, 0);
   const qpInserts = flat.filter((s) => s.sql.startsWith("INSERT INTO daily_query_pages"));
   check("every pair Google returns is stored", qpInserts.length, (PAIR_QUERIES + 1) * GSC_SITES.length);
   const kwInserts = flat.filter((s) => s.sql.startsWith("INSERT INTO daily_keywords"));
-  check("...and one derived query row per distinct query", kwInserts.length, PAIR_QUERIES * GSC_SITES.length);
+  check("...with one query row per distinct query on filtered hosts, Google's own rows elsewhere",
+    kwInserts.length, PAIR_QUERIES * filtered.length + KEYWORD_ROW_LIMIT * whole.length);
   // The derivation is exact: the two-page query sums its clicks and impressions
   // and takes the impression-weighted position, not the mean of the two.
-  const derived = kwInserts.find((s) => s.binds[1] === GSC_SITES[0].host && s.binds[2] === "query 0");
+  const derived = kwInserts.find((s) => s.binds[1] === filtered[0].host && s.binds[2] === "query 0");
   check("a query ranking two pages stores the summed clicks", derived?.binds[3], 4);
   check("...summed impressions", derived?.binds[4], 50);
   check("...and the impression-weighted position", derived?.binds[5], 5);
-  // Every clicks/impressions total across the derived rows equals the pairs'.
+  // Every clicks total across the derived rows equals the pairs'; impressions too,
+  // still counted per page (countSearches corrects them on read).
   const sumOf = (list, idx) => list.reduce((sum, s) => sum + s.binds[idx], 0);
-  check("derived clicks total the pairs' clicks", sumOf(kwInserts, 3), sumOf(qpInserts, 4));
-  check("...and impressions likewise", sumOf(kwInserts, 4), sumOf(qpInserts, 5));
+  const isFiltered = (s) => filtered.some((site) => site.host === s.binds[1]);
+  check("derived clicks total the pairs' clicks",
+    sumOf(kwInserts.filter(isFiltered), 3), sumOf(qpInserts.filter(isFiltered), 4));
+  check("...and impressions likewise",
+    sumOf(kwInserts.filter(isFiltered), 4), sumOf(qpInserts.filter(isFiltered), 5));
 
   // THE BUDGET. wrangler.jsonc sets the per-invocation subrequest limit (it was the free
   // plan's 50, when runDaily sat in the high 40s with 17 Search Console properties) — see the note
@@ -657,6 +667,14 @@ const runBing = async (env) => {
     check("...but a coarser counted answer leaves the census headline alone", headline(coarser.flat), "30/60");
     rumCensusVisits = 20;
     rumCountedInterval = null;
+
+    // 2026-12-10: exact counts without direct rows let a 3,072-session crawler through.
+    rumInterval = 1;
+    rumNoDirect = true;
+    const blind = await run({ GSC_SA_KEY });
+    rumNoDirect = false;
+    check("missing direct sessions flag the night, so the repair cron re-reads it", blind.result.rumSampled.length > 0, true);
+    check("...without being mistaken for an empty answer", blind.result.rumEmpty ?? false, false);
 
     // 2026-11-25: a coarser retry must not overwrite the finer rows already stored.
     storedSampling = { sample_interval: 1 };

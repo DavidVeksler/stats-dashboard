@@ -6,7 +6,7 @@
 import worker from "../src/index.js";
 import { looksMalformed } from "../src/urls.js";
 import { expectedCtr, classifyOpportunity, TARGET_POSITION, MIN_ACTIONABLE_CLICKS,
-  POSITION_MIN_IMPRESSIONS, RANK_MAX_POSITION, OPPORTUNITY_MIN_IMPRESSIONS } from "../src/opportunities.js";
+  POSITION_MIN_IMPRESSIONS, RANK_MAX_POSITION, OPPORTUNITY_MIN_IMPRESSIONS, countSearches, isNonSearchQuery } from "../src/opportunities.js";
 import { KEYWORD_ROW_LIMIT } from "../src/gsc.js";
 import { CANNIBAL_MIN_IMPRESSIONS, CANNIBAL_MIN_SHARE } from "../src/opportunities.js";
 import { SITES, FORUMS } from "../src/config.js";
@@ -211,13 +211,15 @@ const KEYWORDS = [
 //   bitcoin recovery     one page                            -> a rank row that names its page
 //   regex cheatsheet     one page                            -> a snippet row that names its page
 //   incest forum         NO pair row at all                  -> stays badge-eligible, carries no page
+// Pair impressions sum to MORE than the query row on multi-page queries, as they do
+// in a real property-counted pull: one search can show two pages.
 const QUERY_PAGES = [
-  { host: FORUM_HOST, query: "objectivism online", page: `https://${FORUM_HOST}/`, clicks: 2, impressions: 90, position: 3.8 },
-  { host: FORUM_HOST, query: "objectivism online", page: `https://${FORUM_HOST}/forums/`, clicks: 0, impressions: 60, position: 5.5 },
+  { host: FORUM_HOST, query: "objectivism online", page: `https://${FORUM_HOST}/`, clicks: 2, impressions: 96, position: 3.8 },
+  { host: FORUM_HOST, query: "objectivism online", page: `https://${FORUM_HOST}/forums/`, clicks: 0, impressions: 64, position: 5.5 },
   { host: FORUM_HOST, query: "objectivist ethics", page: `https://${FORUM_HOST}/topic/ethics`, clicks: 0, impressions: 7, position: 9 },
-  { host: FORUM_HOST, query: "objectivist ethics", page: `https://${FORUM_HOST}/topic/ethics-2`, clicks: 0, impressions: 3, position: 14 },
+  { host: FORUM_HOST, query: "objectivist ethics", page: `https://${FORUM_HOST}/topic/ethics-2`, clicks: 0, impressions: 4, position: 14 },
   { host: FORUM_HOST, query: "ayn rand forum", page: `https://${FORUM_HOST}/`, clicks: 1, impressions: 190, position: 8 },
-  { host: FORUM_HOST, query: "ayn rand forum", page: `https://${FORUM_HOST}/topic/rand`, clicks: 0, impressions: 10, position: 10 },
+  { host: FORUM_HOST, query: "ayn rand forum", page: `https://${FORUM_HOST}/topic/rand`, clicks: 0, impressions: 12, position: 10 },
   { host: FORUM_HOST, query: "objectivism forum", page: `https://${FORUM_HOST}/`, clicks: 0, impressions: 120, position: 6.4 },
   { host: FORUM_HOST, query: "is altruism evil", page: `https://${FORUM_HOST}/topic/altruism`, clicks: 0, impressions: 45, position: 11 },
   { host: WALLET_HOST, query: "bitcoin recovery", page: `https://${WALLET_HOST}/recover`, clicks: 0, impressions: 13, position: 31.2 },
@@ -318,6 +320,7 @@ const onDate = (rows, [d]) => rows.filter((r) => r.date === d);
 // Every SELECT the read path issues, as { table, binds }, so the read WIDTH can
 // be asserted rather than inferred from the results.
 let readWidths = [];
+let samplingRows = []; // daily_rum_sampling, empty = every night exact
 const tableOf = (sql) => (sql.match(/FROM\s+(\w+)/i) ?? [])[1] ?? null;
 const db = {
   prepare(sql) {
@@ -352,6 +355,7 @@ const db = {
       if (sql.includes("daily_bing_summary")) return { results: onDate(bingSummaryRows, binds) };
       if (sql.includes("daily_bing_keywords")) return { results: onDate(bingKeywordRows, binds) };
       if (sql.includes("daily_forum_activity")) return { results: between(forumActivityRows, binds) };
+      if (sql.includes("daily_rum_sampling")) return { results: between(samplingRows, binds) };
       if (sql.includes("daily_signals")) return { results: between(dailySignalRows, binds) };
       // R2 bucket rows for the zone host (the 2026-09-27 migration shape): a
       // summary per night over the history window, the rest latest-day only.
@@ -769,8 +773,7 @@ if (process.argv.includes("--signals")) {
   check("...named by engine", data.totals.ai.engines.map((e) => `${e.engine} ${e.visits}`).join(", "), "ChatGPT 2");
   check("...with the previous day as the comparison", data.totals.ai.previousVisits, 1);
   check("...and the site they landed on", data.totals.ai.hosts[0]?.host, SMALL_HOST);
-  check("the 14-day AI mean counts days with no AI row as zero",
-    data.totals.trend.aiPerDay, 3 / data.totals.trend.days);
+  check("the 14-day AI median counts days with no AI row as zero", data.totals.trend.aiPerDay, 0);
   const month = (await load("period=30")).data.totals.ai;
   check("a row stored as \"ref\" before its engine was listed still counts", month.visits, 3);
   check("...under its engine's name", month.engines.map((e) => e.engine).sort().join(", "), "ChatGPT, Gemini Notebook");
@@ -910,16 +913,22 @@ for (const period of [7, 30]) {
   const trend = totals.trend;
 
   // The two legacy nights carry no marker, so the 14-day window holds 12
-  // counted nights, and the means are over those, computed here from the same
+  // counted nights, and the medians are over those, computed here from the same
   // fixture rows rather than typed in.
   const countedRum = traffic.filter((row) => isRumHost(row.host) && row.date >= "2026-07-27"
     && !(row.host === HOST && LEGACY_DATES.has(row.date)));
   const countedDates = new Set(countedRum.map((row) => row.date));
   const searchRows = referrers.filter((row) => row.kind === "search" && isRumHost(row.host)
     && countedDates.has(row.date) && !(row.host === HOST && LEGACY_DATES.has(row.date)));
-  const per = (rows, pick) => (rows.reduce((sum, row) => sum + pick(row), 0) / countedDates.size).toFixed(1);
+  // A median, so the 2026-12-10 kind of night cannot move "normal".
+  const per = (rows, pick) => {
+    const nights = [...countedDates].map((day) =>
+      rows.filter((row) => row.date === day).reduce((sum, row) => sum + pick(row), 0)).sort((x, y) => x - y);
+    const mid = nights.length / 2;
+    return (nights.length % 2 ? nights[Math.floor(mid)] : (nights[mid - 1] + nights[mid]) / 2).toFixed(1);
+  };
   check("the traffic comparator spans the counted nights only", trend.days, 12);
-  check("...averaging counted sessions the same way the cards do",
+  check("...taking the median of counted sessions the same way the cards do",
     trend.visitsPerDay.toFixed(1), per(countedRum, (row) => row.visits));
   check("...and pageviews", trend.viewsPerDay.toFixed(1), per(countedRum, (row) => row.views));
   check("...and search sessions off the same referrer history",
@@ -1344,6 +1353,60 @@ for (const period of [7, 30]) {
   }
 
   dailySignalRows = saved;
+}
+
+// 17b. Standing search backlog never escalates and sorts below same-severity
+//      signals about something that changed; the streak window ignores the period.
+{
+  const saved = dailySignalRows;
+  dailySignalRows = Array.from({ length: 90 }, (_, i) => {
+    const day = new Date(Date.UTC(2026, 7, 8 - i)).toISOString().slice(0, 10);
+    return [{ date: day, host: FORUM_HOST, kind: "snippet-gap" }, { date: day, host: MALFORMED_HOST, kind: "malformed-urls" }];
+  }).flat();
+  for (const period of [1, 30]) {
+    const { data } = await load(`period=${period}`);
+    const backlog = data.signals.find((s) => s.host === FORUM_HOST && s.kind === "snippet-gap");
+    const fault = data.signals.find((s) => s.host === MALFORMED_HOST && s.kind === "malformed-urls");
+    check(`period=${period}: the streak is counted over the same 60 days`, backlog?.recurrence, 60);
+    check("...and says it is capped", backlog?.recurrenceCapped, true);
+    check("...search backlog stays severity 2", backlog?.severity, 2);
+    check("...while a repeating fault still escalates", fault?.severity, 1);
+    check("...and sorts above it", data.signals.indexOf(fault) < data.signals.indexOf(backlog), true);
+  }
+  dailySignalRows = saved;
+}
+
+// 17c. A sampled night: said on the page, and no change computed across it.
+{
+  const exact = (await load("period=1")).data;
+  check("no sampled night, no warning", exact.totals.sampledNights.length, 0);
+  samplingRows = [{ date: "2026-08-09", sample_interval: 10 }, { date: "2026-08-08", sample_interval: 1.004 }];
+  const { data } = await load("period=1");
+  check("a sampled night is reported", data.totals.sampledNights.map((n) => n.date).join(), "2026-08-09");
+  check("...with no headline change", data.totals.delta, null);
+  check("...nor AI change", data.totals.ai.delta, null);
+  check("...nor any RUM card change",
+    data.sites.filter((s) => s.measurement !== "zone" && isRumHost(s.host)).every((s) => s.delta == null), true);
+  samplingRows = [{ date: "2026-08-08", sample_interval: 10 }];
+  const prior = (await load("period=1")).data;
+  check("a sampled PREVIOUS night also blocks the change", prior.totals.delta, null);
+  check("...without calling the current night an estimate", prior.totals.sampledNights.length, 0);
+  samplingRows = [];
+}
+
+// 17d. Page-counted impressions become searches; non-searches are not opportunities.
+{
+  const pages = { a: [{ page: "/", impressions: 47, position: 1.1 }, { page: "/x", impressions: 30, position: 4 }] };
+  const [fixed] = countSearches([{ query: "a", clicks: 8, impressions: 77, position: 2.2 }], pages);
+  check("a row counted once per page falls back to its leading page", `${fixed.impressions}@${fixed.position}`, "47@1.1");
+  check("...keeping its clicks", fixed.clicks, 8);
+  check("a row Google counted by search is untouched",
+    countSearches([{ query: "a", clicks: 8, impressions: 60, position: 2 }], pages)[0].impressions, 60);
+  check("impressions never fall below clicks",
+    countSearches([{ query: "a", clicks: 50, impressions: 77, position: 2 }], pages)[0].impressions, 50);
+  check("a site: lookup is not a search", isNonSearchQuery("site:example.com bitcoin"), true);
+  check("...nor is a pasted prompt", isNonSearchQuery("x".repeat(101)), true);
+  check("an ordinary query with a colon is", isNonSearchQuery("python: list website: names"), false);
 }
 
 // 18. `/health` (spec item 13) reports pipeline age instead of the literal

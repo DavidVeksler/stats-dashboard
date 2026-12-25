@@ -397,7 +397,7 @@ const required = [
   // visibly different number from the sample's 4.6%, because a top-query
   // expectation is not a verdict on the corpus.
   "top 18 queries: 4.6% vs ~5.9% expected · 41% of impr.",
-  "14-day mean 96/day", "186/day here",
+  "14-day median 96/day", "186/day here",
   "14-snapshot mean 42", "Google mean 2.0%",
   "rolling windows 2026-06-29–2026-07-01 through 2026-07-12–2026-07-14",
   "consecutive snapshots overlap",
@@ -512,6 +512,14 @@ if (!historicalHtml.includes("<b>Unattributed: 200 sessions (15.4%)</b>")) {
 }
 // The multi-day views are the ones that reach back over pre-change rows, so they
 // are rendered too rather than trusting the 7-day fixture to cover it.
+// A sampled night is said on the page, above the numbers, and only then.
+const sampledHtml = renderDashboard({ ...fixture,
+  totals: { ...fixture.totals, sampledNights: [{ date: "2026-07-13", interval: 10 }] } });
+if (html.includes('class="sample-warning"')) throw new Error("exact nights must not carry the sampling warning");
+if (!sampledHtml.includes('class="sample-warning"') || !sampledHtml.includes("is an estimate")) {
+  throw new Error("a sampled night must be announced");
+}
+
 for (const periodDays of [1, 7, 30]) {
   const periodHtml = renderDashboard({ ...fixture, periodDays });
   if (!periodHtml.includes("Traffic sources (RUM sites only)")) {
@@ -526,7 +534,7 @@ for (const periodDays of [1, 7, 30]) {
   if (periodHtml.includes("/day here") !== wantsPerDay) {
     throw new Error(`period=${periodDays} rendered the wrong comparator form`);
   }
-  if (!periodHtml.includes("14-day mean 96/day")) {
+  if (!periodHtml.includes("14-day median 96/day")) {
     throw new Error(`period=${periodDays} lost its 14-day comparator`);
   }
 }

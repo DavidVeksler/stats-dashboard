@@ -83,6 +83,15 @@ export const ERROR_MIN_REQUESTS = 50;
 
 export const MALFORMED_MIN_PATHS = 3;
 
+// Standing search backlog: true every night until someone does the work. Repeating
+// does not make one more urgent, so these never escalate with recurrence (loadDashboard)
+// and sort after same-severity signals about something that broke or changed. Before
+// this, 13 of 22 signals read "Act today", and a 35% drop on the biggest site sat
+// fourteenth beneath a list that had not changed in two months.
+export const BACKLOG_KINDS = new Set(["snippet-gap", "rank-gap", "query-cannibalization"]);
+export const signalOrder = (a, b) => a.severity - b.severity
+  || Number(BACKLOG_KINDS.has(a.kind)) - Number(BACKLOG_KINDS.has(b.kind));
+
 // Pipeline-health threshold, shared between the stale-pipeline signals (item 12,
 // below) and `GET /health` (src/index.js) so there is one number to tune, not
 // two that can drift apart. 2 days = one full missed night of the nightly cron
@@ -443,7 +452,7 @@ export function computeSignals({ sites = [], date = null, periodDays = 1,
 
   }
 
-  ranked.sort((a, b) => a.signal.severity - b.signal.severity || b.weight - a.weight
+  ranked.sort((a, b) => signalOrder(a.signal, b.signal) || b.weight - a.weight
     // host is null for estate-wide pipeline signals (item 12) — compare the
     // empty string in that case rather than throwing on null.localeCompare.
     || (a.signal.host ?? "").localeCompare(b.signal.host ?? ""));

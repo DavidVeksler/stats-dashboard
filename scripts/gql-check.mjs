@@ -2,7 +2,7 @@
 // `serviceUnavailable` that killed the nightly cron) and must NOT retry real
 // query errors. Stubs fetch and setTimeout; touches no network.
 import assert from "node:assert/strict";
-import { gqlPost, rumSamplingProblem, RUM_MAX_SAMPLE_INTERVAL } from "../src/cloudflare.js";
+import { gqlPost, rumSamplingProblem, RUM_MAX_SAMPLE_INTERVAL, censusSamplingProblems } from "../src/cloudflare.js";
 
 const realFetch = globalThis.fetch;
 const realTimeout = globalThis.setTimeout;
@@ -64,6 +64,23 @@ try {
   assert.equal(rumSamplingProblem([], false), null, "an empty answer from a quiet account is fine");
   assert.equal(rumSamplingProblem([{ count: 7, sum: { visits: 3 } }], true), null,
     "rows without an interval field read as exact rather than throwing");
+
+  // Every alias of the census answer is judged, not just the headline one.
+  const seg = (visits, interval) => ({ count: visits, sum: { visits }, avg: { sampleInterval: interval } });
+  const good = { census: [seg(500, 1)], censusDirect: [seg(300, 1)], evidence: [seg(2400, 10)] };
+  assert.deepEqual(censusSamplingProblems(good, true).problems, [], "exact counts with 1-in-10 evidence are healthy");
+  const noDirect = censusSamplingProblems({ ...good, censusDirect: [] }, true);
+  assert.match(noDirect.problems.join(), /direct sessions missing/, "2026-12-10: missing direct rows are a problem");
+  assert.ok(noDirect.interval > RUM_MAX_SAMPLE_INTERVAL, "...stored as sampled, so the night is repaired");
+  assert.match(censusSamplingProblems({ ...good, censusDirect: [seg(300, 100)] }, true).problems.join(),
+    /direct sessions sample interval 100/, "coarse direct rows are a problem");
+  const thin = censusSamplingProblems({ ...good, evidence: [seg(10002, 10002)] }, true);
+  assert.match(thin.problems.join(), /evidence too thin/, "2026-12-18: one observed session cannot date browsers");
+  assert.ok(thin.interval > RUM_MAX_SAMPLE_INTERVAL);
+  assert.deepEqual(censusSamplingProblems({ ...good, evidence: [seg(1909, 100)] }, true).problems, [],
+    "2026-12-19: 19 observed sessions dated every family correctly");
+  for (const bad of [noDirect, thin]) assert.doesNotMatch(bad.problems.join(), /no rows returned/, "reserved for an empty census");
+  assert.deepEqual(censusSamplingProblems({}, false).problems, [], "a quiet account may be empty");
 
   console.log("GraphQL retry checks passed");
 } finally {

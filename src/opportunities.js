@@ -160,6 +160,18 @@ export function isDeniedQuery(query, site = null) {
   return denyRegexes(site).some((re) => re.test(text));
 }
 
+// Not something a person typed while looking for a page: search-operator lookups
+// (`site:` checks, mostly our own and SEO tools') and prompts pasted whole into a
+// search box or sent by an AI agent. No title rewrite earns a click from either.
+// On 2026-12-24 one pasted 3,000-character prompt ranked fourth among
+// cheatsheets' "recoverable" queries. They stay in the query list, unbadged.
+export const MAX_SEARCH_QUERY_LENGTH = 100;
+const OPERATOR_QUERY = /(?:^|\s)-?(?:site|inurl|allinurl|intitle|allintitle|intext|cache|related|filetype):/i;
+export function isNonSearchQuery(query) {
+  const text = String(query ?? "");
+  return text.length > MAX_SEARCH_QUERY_LENGTH || OPERATOR_QUERY.test(text);
+}
+
 /**
  * Classify one keyword row. Accepts either a raw D1 row ({ query, clicks,
  * impressions, position }) or the renderer's shaped row (which carries a
@@ -176,7 +188,7 @@ export function classifyOpportunity(row, site = null) {
   if (!(position > 0) || impressions < OPPORTUNITY_MIN_IMPRESSIONS) return null;
   // "watch": ranking this deep is a content project, not a task.
   if (position > RANK_MAX_POSITION) return null;
-  if (isDeniedQuery(row.query, site)) return null;
+  if (isDeniedQuery(row.query, site) || isNonSearchQuery(row.query)) return null;
 
   const clicks = Number(row.clicks || 0);
   const ctr = impressions ? clicks / impressions : 0;
@@ -253,6 +265,24 @@ export function groupQueryPages(rows) {
   return byQuery;
 }
 
+// Turn page-counted impressions back into searches. A row whose impressions equal
+// the sum over two or more of its pages was counted once per page shown (see
+// summarizeQueryPages in gsc.js), so a search that listed nine pages is in there
+// nine times. The page with the most impressions gives the best available count of
+// searches: each search shows a page at most once, so it is a floor, and it is exact
+// whenever that page appears every time. Its position goes with it. Rows Google
+// aggregated by property come in below the page sum and pass through untouched, as
+// do single-page queries. Clicks are never changed.
+export function countSearches(rows, queryPages) {
+  return (rows ?? []).map((row) => {
+    const pages = queryPages?.[String(row.query ?? "")];
+    if (!pages || pages.length < 2) return row;
+    const summed = pages.reduce((sum, page) => sum + page.impressions, 0);
+    if (Number(row.impressions || 0) !== summed) return row;
+    return { ...row, impressions: Math.max(pages[0].impressions, Number(row.clicks || 0)), position: pages[0].position };
+  });
+}
+
 // The page a query row should point the reader at: the one holding the largest
 // share of its stored impressions. Null when the pairs carry no row for it —
 // a query stored before daily_query_pages existed, or one whose pairs were cut
@@ -315,7 +345,7 @@ export function findCannibalized(queryPages, site = null) {
     if (impressions < CANNIBAL_MIN_IMPRESSIONS) continue;
     const competing = pages.filter((page) => page.share >= CANNIBAL_MIN_SHARE);
     if (competing.length < 2) continue;
-    if (isDeniedQuery(query, site)) continue;
+    if (isDeniedQuery(query, site) || isNonSearchQuery(query)) continue;
     out.push({ query, impressions, pages: competing });
   }
   return out.sort((a, b) => b.impressions - a.impressions

@@ -1,22 +1,31 @@
 import { SITES, FORUMS, CF_ACCOUNTS, registrableDomain, AI_ANSWER_ENGINES, aiEngineOf } from "./config.js";
-import { pullTraffic, pullZoneTraffic, topReferrers, topPages, RUM_ROW_LIMIT } from "./cloudflare.js";
+import { pullTraffic, pullZoneTraffic, topReferrers, topPages, RUM_ROW_LIMIT, RUM_MAX_SAMPLE_INTERVAL } from "./cloudflare.js";
 import { pullForumStats } from "./discourse.js";
 import { pullR2, summarizeR2, summarizeCache, estimateR2Cost, opClass, R2_PRICING } from "./r2.js";
-import { getAccessToken, queryKeywords, queryPages, querySearchSummary, summarizeKeywordRows,
+import { getAccessToken, queryKeywords, queryPages, querySearchSummary,
   queryQueryPages, summarizeQueryPages, KEYWORD_ROW_LIMIT, QUERY_PAGE_ROW_LIMIT } from "./gsc.js";
 import { queryRankAndTraffic as queryBingSummary, queryKeywords as queryBingKeywords,
   getUserSites as getBingSites, diffBingSites, bingUrlsOf,
   mergeBingSummaries, mergeBingKeywords } from "./bing.js";
-import { crawlerAccounting, summarizeVerifiedBots, summarizeNonContent } from "./bots.js";
+import { crawlerAccounting, summarizeVerifiedBots, summarizeNonContent, MISCOUNTED_NIGHTS, SAMPLED_BEFORE_TRACKING } from "./bots.js";
 import { rankOpportunities, expectedCtr, POSITION_MIN_IMPRESSIONS,
-  groupQueryPages, pageForQuery, attachPages, rankPageOpportunities, findCannibalized } from "./opportunities.js";
-import { computeSignals, STALE_PIPELINE_DAYS } from "./signals.js";
+  groupQueryPages, countSearches, pageForQuery, attachPages, rankPageOpportunities, findCannibalized } from "./opportunities.js";
+import { computeSignals, signalOrder, BACKLOG_KINDS, STALE_PIPELINE_DAYS } from "./signals.js";
 import { renderDashboard } from "./render.js";
 
 // How many trailing days every KPI comparator averages over. One number, so the
 // tiles cannot each claim a different window, and the renderer reads it back off
 // totals.trend rather than restating it.
 const COMPARATOR_DAYS = 14;
+
+// How far back a signal's "N days running" is counted, whatever period is on
+// screen. At the cap the page says "60+", because the true run is unknown.
+const RECURRENCE_DAYS = 60;
+
+// First snapshot whose search totals are Google's own for every site. Earlier rows
+// were summed from query rows and are short by the anonymized queries, so the two
+// are never averaged together. Old rows are not rewritten.
+const SEARCH_TOTALS_SINCE = "2026-12-25";
 
 // Which instrumentation a site's numbers come from. RUM sites carry the Web
 // Analytics beacon and are measured in sessions; zone sites have no HTML page to
@@ -601,10 +610,11 @@ async function runDaily(env, now = new Date()) {
         // GSC key refreshes traffic without wiping keyword history at all.
         let pairs = [], rows = [], pages = [], summary = null;
         let pairsOk = false, keywordsOk = false, pagesOk = false;
-        // One request for (query, page) pairs replaces the old ["query"] request
-        // (spec item 17): the per-query rows are derived from the pairs, exactly,
-        // when the pull is untruncated — see summarizeQueryPages in gsc.js. Only
-        // a truncated pull costs the second request, and that is reported.
+        // The (query, page) pairs say which page ranks; the per-query rows are a
+        // separate request because the pairs count one impression per page shown,
+        // not per search (see summarizeQueryPages in gsc.js). A page-filtered host
+        // is the exception: Google can only count it by page, so its rows come from
+        // the pairs unless those were truncated.
         try {
           pairs = await queryQueryPages(token, gsc, gStart, gEnd, QUERY_PAGE_ROW_LIMIT, gscPageFilter);
           pairsOk = true;
@@ -612,11 +622,11 @@ async function runDaily(env, now = new Date()) {
           notes.push(`gsc query pages ${host}: ${e.message}`.slice(0, 140));
           gscFailedHosts.add(host);
         }
-        if (pairsOk && pairs.length < QUERY_PAGE_ROW_LIMIT) {
+        if (gscPageFilter && pairsOk && pairs.length < QUERY_PAGE_ROW_LIMIT) {
           rows = summarizeQueryPages(pairs);
           keywordsOk = true;
         } else {
-          if (pairsOk) truncatedPairHosts.push(host);
+          if (pairsOk && pairs.length >= QUERY_PAGE_ROW_LIMIT) truncatedPairHosts.push(host);
           try {
             rows = await queryKeywords(token, gsc, gStart, gEnd, KEYWORD_ROW_LIMIT, gscPageFilter);
             keywordsOk = true;
@@ -632,21 +642,13 @@ async function runDaily(env, now = new Date()) {
           notes.push(`gsc pages ${host}: ${e.message}`.slice(0, 140));
           gscFailedHosts.add(host);
         }
-        // Skip the separate summary request when the keyword pull already came
-        // back complete (not truncated at KEYWORD_ROW_LIMIT) — those rows already
-        // are the whole per-query corpus, so summing them is exact. See
-        // summarizeKeywordRows in gsc.js for why, and why this call is worth
-        // saving. Falls back to the real summary request when truncated, or when
-        // the keyword pull itself failed.
-        if (keywordsOk && rows.length < KEYWORD_ROW_LIMIT) {
-          summary = summarizeKeywordRows(rows);
-        } else {
-          try {
-            summary = await querySearchSummary(token, gsc, gStart, gEnd, gscPageFilter);
-          } catch (e) {
-            notes.push(`gsc summary ${host}: ${e.message}`.slice(0, 140));
-            gscFailedHosts.add(host);
-          }
+        // Always Google's own total, never a sum over query rows: those omit
+        // anonymized queries. See querySearchSummary in gsc.js.
+        try {
+          summary = await querySearchSummary(token, gsc, gStart, gEnd, gscPageFilter);
+        } catch (e) {
+          notes.push(`gsc summary ${host}: ${e.message}`.slice(0, 140));
+          gscFailedHosts.add(host);
         }
         if (pairsOk) {
           stmts.push(env.DB.prepare(`DELETE FROM daily_query_pages WHERE date=? AND host=?`).bind(date, host));
@@ -706,7 +708,7 @@ async function runDaily(env, now = new Date()) {
   // truncatedPairHosts above for why it must not flip `ok`.
   const info = [
     ...(truncatedPairHosts.length
-      ? [`gsc pairs truncated at ${QUERY_PAGE_ROW_LIMIT} (fell back to a query pull): ${truncatedPairHosts.join(", ")}`] : []),
+      ? [`gsc pairs truncated at ${QUERY_PAGE_ROW_LIMIT} (page shares incomplete): ${truncatedPairHosts.join(", ")}`] : []),
     ...(rumSampled.length ? [`rum sampled by Cloudflare, rows ${rumEmpty ? "NOT written (empty answer, last good night kept)"
       : rumKept ? "NOT written (coarser than the stored pull, which is kept)" : "written as returned"}: ${rumSampled.join("; ")}`.slice(0, 200)] : []),
     ...(rumTruncated.length ? [`rum rows truncated at ${RUM_ROW_LIMIT}: ${rumTruncated.join(", ")}`] : []),
@@ -1159,7 +1161,7 @@ async function loadDashboard(env, options = {}) {
       forums: FORUMS.map(({ name, host }) => ({ host, name, usersCount: 0, activeToday: 0, active7d: 0,
         active30d: 0, newToday: 0, new7d: 0, new30d: 0, postsToday: 0, postsCount: 0, topicsCount: 0,
         meanActiveToday: 0, spark: [], hasData: false })),
-      totals: { visits: 0, views: 0, pagesPerSession: 0, search: 0,
+      totals: { sampledNights: [], visits: 0, views: 0, pagesPerSession: 0, search: 0,
         domains: selectedSites.length, active: 0,
         rumDomains: selectedSites.filter((s) => measurementOf(s) === "rum").length,
         zoneDomains: selectedSites.filter((s) => measurementOf(s) === "zone").length,
@@ -1279,7 +1281,9 @@ async function loadDashboard(env, options = {}) {
     `SELECT date,host,users_count,active_today,active_7d,active_30d,new_today,new_7d,new_30d,posts_today,posts_count,topics_count
      FROM daily_forum_activity WHERE date BETWEEN ? AND ? ORDER BY date ASC`
   ).bind(historyStart, date).all().catch(() => ({ results: [] }));
-  // Real recurrence (spec item 15), read from what item 14 persists. The
+  // Real recurrence (spec item 15), read from what item 14 persists. A fixed
+  // RECURRENCE_DAYS, NOT the history window: that one follows the period toggle, so
+  // the same signal read "29 days running" at 24h and "59 days running" at 30d. The
   // window is the trailing history BEFORE today — up to and including
   // `addDays(date, -1)`, never `date` itself, since today's own row for the
   // signal currently being computed does not exist yet at read time. Same
@@ -1288,7 +1292,7 @@ async function loadDashboard(env, options = {}) {
   // and every signal should read recurrence 0 rather than the page 500ing.
   const dailySignalsQuery = env.DB.prepare(
     `SELECT date,host,kind FROM daily_signals WHERE date BETWEEN ? AND ?`
-  ).bind(historyStart, addDays(date, -1)).all().catch(() => ({ results: [] }));
+  ).bind(addDays(date, -RECURRENCE_DAYS), addDays(date, -1)).all().catch(() => ({ results: [] }));
   // AI answer-engine referrals for the estate "AI referrals" tile, over the
   // history window so one read gives the current period, the previous period and
   // the 14-day comparator. Selected by REFERER HOST (the same substrings
@@ -1362,9 +1366,15 @@ async function loadDashboard(env, options = {}) {
   ).bind(date).all().catch(() => ({ results: [] }));
   const countedSincePromise = env.DB.prepare(`SELECT MIN(date) AS d FROM daily_rum_filter`)
     .first().catch(() => null);
-  const [zoneDims, r2Summaries, r2Ops, r2Objects, r2Dims, rumFilter, browserRows, countedSinceRow] = await Promise.all(
+  // Nights Cloudflare answered with a sample, and miscounted nights since re-read.
+  const samplingPromise = env.DB.prepare(
+    `SELECT date,sample_interval FROM daily_rum_sampling WHERE date BETWEEN ? AND ?`
+  ).bind(historyStart, date).all().catch(() => ({ results: [] }));
+  const repairsPromise = env.DB.prepare(`SELECT date FROM rum_repairs WHERE date BETWEEN ? AND ?`)
+    .bind(historyStart, date).all().catch(() => ({ results: [] }));
+  const [zoneDims, r2Summaries, r2Ops, r2Objects, r2Dims, rumFilter, browserRows, countedSinceRow, sampling, repairs] = await Promise.all(
     [zoneDimsPromise, r2SummaryPromise, r2OpsPromise, r2ObjectsPromise, r2DimsPromise,
-      rumFilterPromise, browsersPromise, countedSincePromise]);
+      rumFilterPromise, browsersPromise, countedSincePromise, samplingPromise, repairsPromise]);
   // RUM rows count only from nights the current-browser rule wrote (a
   // daily_rum_filter marker exists for that date and host). Rows before the
   // rule shipped hold raw totals, crawlers included (165,832 "sessions" on
@@ -1373,15 +1383,40 @@ async function loadDashboard(env, options = {}) {
   // rule does not apply to them (see crawlerAccounting).
   const rumHostSet = new Set(SITES.filter((site) => measurementOf(site) === "rum").map((site) => site.host));
   const automatedByKey = new Map((rumFilter.results ?? []).map((row) => [`${row.date}|${row.host}`, row]));
-  const counted = (row) => !rumHostSet.has(row.host) || automatedByKey.has(`${row.date}|${row.host}`);
+  // MISCOUNTED_NIGHTS (bots.js) have a marker but hold wrong counts; they are
+  // dropped the same way until a repair rewrites them.
+  const repaired = new Set((repairs.results ?? []).map((row) => row.date));
+  const miscounted = (day) => MISCOUNTED_NIGHTS.has(day) && !repaired.has(day);
+  const counted = (row) => !rumHostSet.has(row.host)
+    || (automatedByKey.has(`${row.date}|${row.host}`) && !miscounted(row.date));
   for (const rows of [tr, previousTr, refs, hist, histRefs, cfPages, aiRefs]) {
     if (rows?.results) rows.results = rows.results.filter(counted);
   }
   const countedSince = countedSinceRow?.d ?? null;
 
+  // Nights in either period whose counts are estimates. A 1-in-10 sample of a small
+  // site is mostly noise (a forum went "up 676%" on 38 observed sessions), so no
+  // change is computed across one.
+  const sampledNights = [...(sampling.results ?? []),
+    ...SAMPLED_BEFORE_TRACKING.filter((day) => day >= historyStart && day <= date && !repaired.has(day))
+      .map((day) => ({ date: day, sample_interval: 10 }))]
+    .filter((row) => Number(row.sample_interval) > RUM_MAX_SAMPLE_INTERVAL && !miscounted(row.date))
+    .map((row) => ({ date: row.date, interval: Number(row.sample_interval) }))
+    .sort((a, b) => a.date.localeCompare(b.date));
+  const sampledInPeriod = sampledNights.filter((night) => night.date >= start);
+  const comparable = !sampledNights.some((night) => night.date >= previousStart);
+
   const byHost = (rows, h) => (rows.results ?? []).filter((r) => r.host === h);
-  const availableDates = [...new Set((tr.results ?? []).map((row) => row.date))].sort();
-  const previousAvailableDates = [...new Set((previousTr.results ?? []).map((row) => row.date))].sort();
+  // Nights with counted RUM traffic. A zone host's row must not stand in for one:
+  // on 2026-12-13 only the zone pull was stored, the week was reported as complete,
+  // and six nights were compared with seven. Zone nights count only when no RUM
+  // site is on screen.
+  const rumOnScreen = selectedSites.some((site) => measurementOf(site) === "rum");
+  const nightsIn = (rows) => [...new Set((rows.results ?? [])
+    .filter((row) => selectedHosts.has(row.host) && (!rumOnScreen || rumHostSet.has(row.host)))
+    .map((row) => row.date))].sort();
+  const availableDates = nightsIn(tr);
+  const previousAvailableDates = nightsIn(previousTr);
   const sumTraffic = (rows) => rows.reduce((acc, row) => {
     const filtered = automatedByKey.get(`${row.date}|${row.host}`);
     acc.visits += Number(row.visits || 0);
@@ -1425,6 +1460,15 @@ async function loadDashboard(env, options = {}) {
     }
     return [...merged.values()].sort((a, b) => b.visits - a.visits);
   };
+  // Query rows as searches rather than page appearances, once, before anything reads
+  // them. Only page-filtered hosts and snapshots before SEARCH_TOTALS_SINCE hold
+  // page-counted rows. Feeds the cards, both opportunity classes and the CTR and position tiles.
+  const queryPagesByHost = new Map(selectedSites.map((s) =>
+    [s.host, groupQueryPages(byHost(queryPagesRows, s.host).filter((r) => r.date === date))]));
+  const keywordRows = selectedSites.flatMap((s) =>
+    s.gscPageFilter || date < SEARCH_TOTALS_SINCE
+      ? countSearches(byHost(kws, s.host).filter((r) => r.date === date), queryPagesByHost.get(s.host))
+      : byHost(kws, s.host).filter((r) => r.date === date));
   let sites = selectedSites.map((s) => {
     const t = sumTraffic(byHost(tr, s.host));
     const previous = sumTraffic(byHost(previousTr, s.host));
@@ -1432,7 +1476,7 @@ async function loadDashboard(env, options = {}) {
     // `date` in SQL (see the read-width note); the filter stays as a cheap
     // belt-and-braces so a future widening of either read cannot silently turn
     // these panels into a sum over the window.
-    const kwRows = byHost(kws, s.host).filter((r) => r.date === date);
+    const kwRows = keywordRows.filter((r) => r.host === s.host);
     const pageRows = byHost(pages, s.host).filter((r) => r.date === date);
     // Both opportunity classes, each ranked by its own metric, over every stored
     // keyword row rather than the twelve the card shows. The renderer re-derives
@@ -1441,7 +1485,7 @@ async function loadDashboard(env, options = {}) {
     // The query-to-page join (spec item 17). The classifier's verdict is made
     // from the query row alone; the page is attached beside it afterwards, so
     // the badge and the "Pages to fix" list cannot disagree about a query.
-    const queryPages = groupQueryPages(byHost(queryPagesRows, s.host).filter((r) => r.date === date));
+    const queryPages = queryPagesByHost.get(s.host);
     const opportunities = attachPages(rankOpportunities(kwRows, s), queryPages);
     const pageOpportunities = rankPageOpportunities(opportunities);
     const cannibalized = findCannibalized(queryPages, s);
@@ -1493,7 +1537,7 @@ async function loadDashboard(env, options = {}) {
       previousVisits: previous.visits,
       // Like for like only: a period missing a night against a full one is not
       // a change in traffic.
-      delta: previous.visits && previous.days === t.days
+      delta: previous.visits && previous.days === t.days && (comparable || measurementOf(s) === "zone")
         ? (t.visits - previous.visits) / previous.visits : null,
       pagesPerSession: currentRate,
       previousPagesPerSession: previousRate,
@@ -1603,6 +1647,14 @@ async function loadDashboard(env, options = {}) {
     if (rec) rec.search += Number(row.visits || 0);
   }
   const trafficTrend = [...dailyRum.values()].sort((a, b) => a.date.localeCompare(b.date)).slice(-COMPARATOR_DAYS);
+  // Median, not mean, for the per-day traffic comparators: "normal" has to survive
+  // one freak night. One crawler night (4,244 sessions) pulled the 14-day mean to 753
+  // when a typical night was about 490.
+  const medianBy = (rows, pick) => {
+    const sorted = rows.map(pick).sort((a, b) => a - b);
+    const mid = Math.floor(sorted.length / 2);
+    return !sorted.length ? 0 : sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+  };
   const meanOf = (rows, pick) => (rows.length
     ? rows.reduce((sum, row) => sum + pick(row), 0) / rows.length : 0);
 
@@ -1661,15 +1713,19 @@ async function loadDashboard(env, options = {}) {
     rec.gscWindow = rec.gscWindow || row.gsc_window || null;
     gscByDate.set(row.date, rec);
   }
-  const gscTrend = [...gscByDate.values()].sort((a, b) => a.date.localeCompare(b.date)).slice(-COMPARATOR_DAYS);
+  // Snapshots either side of SEARCH_TOTALS_SINCE count different things, so the
+  // mean is taken only over those counted the same way as the latest one.
+  const gscTrend = [...gscByDate.values()]
+    .filter((row) => (row.date >= SEARCH_TOTALS_SINCE) === (date >= SEARCH_TOTALS_SINCE))
+    .sort((a, b) => a.date.localeCompare(b.date)).slice(-COMPARATOR_DAYS);
   const gscTrendClicks = gscTrend.reduce((sum, row) => sum + row.clicks, 0);
   const gscTrendImpressions = gscTrend.reduce((sum, row) => sum + row.impressions, 0);
 
   // Median position, not mean. A mean across a branded position-1 query and a
   // position-90 stray is not a number any decision rests on; it moves when the
   // junk moves and stays put when the work lands.
-  const latestKeywordRows = (kws.results ?? [])
-    .filter((row) => row.date === date && selectedHosts.has(row.host) && Number(row.position || 0) > 0);
+  const latestKeywordRows = keywordRows
+    .filter((row) => Number(row.position || 0) > 0);
   const positionRows = latestKeywordRows
     .filter((row) => Number(row.impressions || 0) >= POSITION_MIN_IMPRESSIONS);
   const positions = positionRows.map((row) => Number(row.position)).sort((a, b) => a - b);
@@ -1704,7 +1760,11 @@ async function loadDashboard(env, options = {}) {
       sum + Number(row.impressions || 0) * expectedCtr(Number(row.position)), 0) / mixImpressions
     : 0;
   const sampleCtr = mixImpressions ? mixClicks / mixImpressions : 0;
+  // Like for like only, the same rule as each card, and checked per card: with one
+  // site's nights missing from one side, the sum compares different estates.
+  const likeForLike = comparable && rumSites.every((s) => s.measuredDays === s.previousMeasuredDays);
   const totals = {
+    sampledNights: sampledInPeriod,
     visits: rumSites.reduce((a, s) => a + s.visits, 0),
     views: rumSites.reduce((a, s) => a + s.views, 0),
     search: sourceMix.search,
@@ -1771,18 +1831,18 @@ async function loadDashboard(env, options = {}) {
     ai: {
       visits: aiVisits,
       previousVisits: aiPreviousVisits,
-      delta: aiPreviousVisits ? (aiVisits - aiPreviousVisits) / aiPreviousVisits : null,
+      delta: aiPreviousVisits && likeForLike ? (aiVisits - aiPreviousVisits) / aiPreviousVisits : null,
       engines: byVisits(aiEngines, "engine"),
       hosts: byVisits(aiHosts, "host"),
     },
     trend: {
       window: COMPARATOR_DAYS,
       days: trafficTrend.length,
-      visitsPerDay: meanOf(trafficTrend, (row) => row.visits),
-      viewsPerDay: meanOf(trafficTrend, (row) => row.views),
-      searchPerDay: meanOf(trafficTrend, (row) => row.search),
+      visitsPerDay: medianBy(trafficTrend, (row) => row.visits),
+      viewsPerDay: medianBy(trafficTrend, (row) => row.views),
+      searchPerDay: medianBy(trafficTrend, (row) => row.search),
       // Same days as visitsPerDay; a day with no AI row is a real zero.
-      aiPerDay: meanOf(trafficTrend, (row) => aiByDate.get(row.date) ?? 0),
+      aiPerDay: medianBy(trafficTrend, (row) => aiByDate.get(row.date) ?? 0),
       // Snapshots, not days: consecutive GSC rows overlap by two days out of
       // three, so this is "the average of the last N overlapping windows" and the
       // renderer is required to label it as one.
@@ -1798,10 +1858,7 @@ async function loadDashboard(env, options = {}) {
         clicks: row.clicks, impressions: row.impressions })),
     },
   };
-  // Like for like only, the same rule as each card: a previous period with fewer
-  // counted nights (before the browser rule, or a night refused as sampled) is
-  // not a baseline for a full one.
-  totals.delta = totals.previousVisits && totals.previousDaysAvailable === totals.daysAvailable
+  totals.delta = totals.previousVisits && likeForLike
     ? (totals.visits - totals.previousVisits) / totals.previousVisits : null;
   // RUM pageviews over RUM sessions. Meaningful only because both sides now come
   // from the same instrument.
@@ -1907,14 +1964,16 @@ async function loadDashboard(env, options = {}) {
       const key = `${signal.kind}|${signal.host ?? ""}`;
       const dateSet = recurrenceDates.get(key);
       signal.recurrence = dateSet ? consecutiveBefore(dateSet) : 0;
-      // A repeating, unactioned signal is more urgent, not less — never past
-      // severity 1, and per item 11's already-agreed rule.
-      if (signal.recurrence >= 3 && signal.severity > 1) signal.severity -= 1;
+      signal.recurrenceCapped = signal.recurrence >= RECURRENCE_DAYS;
+      // A repeating, unactioned fault is more urgent, not less — never past
+      // severity 1, and per item 11's already-agreed rule. Standing search backlog
+      // is exempt: see BACKLOG_KINDS.
+      if (signal.recurrence >= 3 && !BACKLOG_KINDS.has(signal.kind) && signal.severity > 1) signal.severity -= 1;
     }
     // Escalation can change the ranking computeSignals already sorted by
     // severity; Array#sort is stable, so re-sorting on severity alone
     // preserves computeSignals' own weight-then-host ordering within a band.
-    signals.sort((a, b) => a.severity - b.severity);
+    signals.sort(signalOrder);
   }
 
   // Forum activity: independent of the RUM/zone measurement split above, so it

@@ -181,6 +181,23 @@ export function countedBrowserClauses(current, censusRows) {
     .map(([browser, versions]) => ({ userAgentBrowser: browser, browserVersion_in: [...versions].sort() }));
 }
 
+// Nights stored as exact whose browser rules ran on a coarse or missing sub-query
+// (see censusSamplingProblems in cloudflare.js, which refuses that now). Read back
+// from Cloudflare on 2026-12-24: on 11-05, 11-27, 12-08 and 12-10, Chrome 156/158/159 desktop
+// segments of 50-1,190 sessions at 97-100% direct were counted as people; on 11-30
+// and 12-18 one observed session dated every browser, so real visitors were dropped.
+// loadDashboard treats each as an uncounted night, exactly like one with no
+// daily_rum_filter marker, unless `rum_repairs` says it has since been re-read.
+// This is an audited list, not a rule: do not add a night because its total looks
+// odd, only after reading its segments. Cloudflare coarsens old RUM data, so the
+// November and early December nights cannot be rebuilt.
+export const MISCOUNTED_NIGHTS = new Set(["2026-11-05", "2026-11-27", "2026-11-30", "2026-12-08", "2026-12-10", "2026-12-18"]);
+
+// Nights stored as sampled before `daily_rum_sampling` existed (it starts 2026-11-25)
+// and never repaired, from their run notes. The history is closed: do not add to it.
+export const SAMPLED_BEFORE_TRACKING = ["2026-11-04", "2026-11-07", "2026-11-09", "2026-11-10",
+  "2026-11-11", "2026-11-12", "2026-11-15"];
+
 // ---- Zone-sourced hosts: the same problem, a different instrument ---------
 //
 // The browser rule above needs a user agent, and the zone log on this plan
