@@ -405,7 +405,7 @@ const required = [
   // "11 RUM sites" and contradict each other about how many sites exist.
   "4 RUM + 2 zone · 4 with traffic",
   "min-height:44px", "Use \" + target + \" color theme",
-  "if (detail.classList.contains(\"detail\") && matchMedia(\"(max-width: 560px)\").matches) detail.removeAttribute(\"open\")",
+  "if (detail.classList.contains(\"detail\") && phone.matches) detail.removeAttribute(\"open\")",
   // Automated traffic must stay visible and named rather than silently dropped.
   "43,659 automated sessions not counted", "(97.1% of what\n    Cloudflare recorded)", "example.com (42,000)",
   "out-of-date browser versions", "Nothing is blocked.",
@@ -912,6 +912,21 @@ for (const stale of ["flooded", "crawler flood", "&sim;&nbsp;", `class="spread"`
 // two fixture sites with automated traffic carry one.
 if (html.split(`class="crawler-row"`).length - 1 !== 2) {
   throw new Error("The automated-traffic line should render for exactly the two fixture sites that have some");
+}
+
+// Phone layout. A bare `1fr` KPI track cannot shrink below its nowrap comparator
+// pill, which once made the whole page 472px wide on a 375px screen.
+if (/\.totals\{[^}]*repeat\(\d,1fr\)/.test(html)) {
+  throw new Error("KPI grid tracks must be minmax(0,1fr) or the page scrolls sideways on phones");
+}
+// Sections folded on a phone have no visible toggle above 560px, so widening must reopen them.
+if (!html.includes('if (!phone.matches) document.querySelectorAll("details.detail")')) {
+  throw new Error("Folded detail sections must reopen when the screen widens past 560px");
+}
+// Every foldable section needs the label the toggle script writes to.
+const foldable = html.match(/<details class="(?:detail|insights)[ "]/g) || [];
+if (foldable.length !== (html.match(/<span class="summary-action">/g) || []).length) {
+  throw new Error("A foldable section is missing its .summary-action label");
 }
 
 if (process.argv.includes("--write")) {

@@ -29,6 +29,7 @@ This file provides guidance to Codex (Codex.ai/code) when working with code in t
 | Bing Search stats | `src/bing.js` + `bing` field in `src/config.js` — a flat API key (`BING_API_KEY`), not OAuth, see the note below |
 | Why the Bing pull runs in GitHub Actions instead of the Worker's own cron | the note on `runBingDaily` in `src/index.js`, and `scripts/bing-pull.mjs` / `.github/workflows/bing-pull.yml` |
 | Re-checking which sites Bing verifies, against `SITES` | `GET /bing-sites?key=…` (`diffBingSites` in `src/bing.js`) |
+| Phone layout (what folds, sticky domain headings, size minimums) | the last `@media (max-width:560px)` block in `src/render.js`; `details.detail` folds on phones only and is always open above 560px. Guards in `scripts/render-check.mjs` |
 | How the cards are grouped and ordered on the page | `groupByDomain` in `src/index.js` (+ `registrableDomain` in `src/config.js`) |
 | Everything else | this file |
 
@@ -328,6 +329,12 @@ accounts** (`CF_ACCOUNTS`) to query. Each site maps a CF `host` (the Web Analyti
   the page showed 30 sessions against ~800. `pullTraffic` returns the weighted `interval`, `rumWriteStatements`
   stores it in `daily_rum_sampling`, and `runDaily` sets `rumKept` (no RUM rows written, note reads `NOT written
   (coarser than the stored pull, which is kept)`) when a sampled pull is no finer than the stored one.
+  **Headline source (2026-12-24): the finer of the two requests.** Cloudflare samples the census and the counted
+  request separately, and the census carries every crawler session, so it can be coarse while the counted one is
+  exact. That day it was 1-in-10 and concordia.davidveksler.com showed 0 sessions beside 19 referred ones (31 on an
+  exact re-read). When an account's census is sampled and its `refs` answer is finer, visits and views come from
+  `refs` (`countedIsFiner` in `src/cloudflare.js`); automated counts still come from the coarse census. The night
+  stays flagged `rum sampled`, so the repair cron still revisits it.
   `degraded` now means only "the browser rules could not run" (no referred sessions to date the current browsers
   from): that still writes no RUM host and is an `ok=0` note. A stored RUM count that is a multiple of 100 or
   1,000, or a RUM host at zero beside a live site, is a sampled night until proven otherwise (grep `runs.note` for
