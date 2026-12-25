@@ -123,6 +123,8 @@ let failR2 = false;
 // around a `run()` to simulate the sampled answers behind the 2026-10-17 round
 // numbers — see part 1a'. `rumRequests` counts the RUM requests a run makes.
 let rumInterval = 1;
+let rumCensusVisits = 20; // counted sessions per host as the census reports them
+let rumCountedInterval = null; // the counted request's own interval; null = same as rumInterval
 let rumEmptyCensus = false; // the 2026-11-08 shape: evidence present, census rows empty
 let rumRequests = 0;
 // The filter the last counted RUM request carried, for the second-rule checks.
@@ -199,7 +201,7 @@ globalThis.fetch = async (input, init = {}) => {
           censusDirect: [{ sum: { visits: 300 }, dimensions: crawlerSegment }],
           census: rumEmptyCensus ? [] : [{ count: 300, sum: { visits: 300 }, avg: { sampleInterval: rumInterval }, dimensions: crawlerSegment },
             ...rum.flatMap((s) => [
-            { count: 40, sum: { visits: 20 }, avg: { sampleInterval: rumInterval },
+            { count: rumCensusVisits * 2, sum: { visits: rumCensusVisits }, avg: { sampleInterval: rumInterval },
               dimensions: { requestHost: s.host, userAgentBrowser: "Chrome", browserVersion: "156" } },
             { count: 500, sum: { visits: 500 }, avg: { sampleInterval: rumInterval },
               dimensions: { requestHost: s.host, userAgentBrowser: "Chrome", browserVersion: "120" } },
@@ -209,7 +211,7 @@ globalThis.fetch = async (input, init = {}) => {
       }
       lastCountedFilter = body.variables?.filter ?? null;
       return json({ data: { viewer: { ...empty, a0: [{
-        refs: rum.map((s) => ({ count: 40, sum: { visits: 20 }, avg: { sampleInterval: rumInterval },
+        refs: rum.map((s) => ({ count: 40, sum: { visits: 20 }, avg: { sampleInterval: rumCountedInterval ?? rumInterval },
           dimensions: { requestHost: s.host, refererHost: "www.google.com" } })),
         pages: rum.map((s) => ({ count: 40, sum: { visits: 20 }, dimensions: { requestHost: s.host, requestPath: "/" } })),
       }] } } });
@@ -636,6 +638,26 @@ const runBing = async (env) => {
     check("...with its sample interval recorded",
       flat.some((s) => s.sql.includes("INTO daily_rum_sampling") && s.binds[1] === 1000), true);
 
+    // 2026-12-24: the census came back 1-in-10 (small hosts at zero) while the
+    // counted request was exact, so concordia showed 0 sessions beside 19 referred.
+    const headline = (flat) => {
+      const row = flat.find((s) => s.sql.startsWith("INSERT INTO daily_traffic")
+        && SITES.find((site) => site.host === s.binds[1])?.trafficSource !== "zone");
+      return `${row?.binds[2]}/${row?.binds[3]}`;
+    };
+    rumInterval = 10;
+    rumCensusVisits = 0;
+    rumCountedInterval = 1;
+    const mixed = await run({ GSC_SA_KEY });
+    check("a sampled census with an exact counted answer takes the headline from the latter", headline(mixed.flat), "20/40");
+    check("...and is still flagged sampled, so the night is repaired", mixed.result.rumSampled.length > 0, true);
+    rumCountedInterval = 100;
+    rumCensusVisits = 30;
+    const coarser = await run({ GSC_SA_KEY });
+    check("...but a coarser counted answer leaves the census headline alone", headline(coarser.flat), "30/60");
+    rumCensusVisits = 20;
+    rumCountedInterval = null;
+
     // 2026-11-25: a coarser retry must not overwrite the finer rows already stored.
     storedSampling = { sample_interval: 1 };
     rumInterval = 1000;
@@ -656,6 +678,8 @@ const runBing = async (env) => {
   } finally {
     storedSampling = null;
     rumInterval = 1;
+    rumCensusVisits = 20;
+    rumCountedInterval = null;
     globalThis.setTimeout = realTimeout;
   }
 }

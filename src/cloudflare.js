@@ -186,6 +186,26 @@ async function rumRequest(env, query, variables, label, judge, budget, backoffMs
   }
 }
 
+function addCounted(totals, host, g) {
+  const t = totals.get(host) ?? { views: 0, visits: 0 };
+  t.views += g.count;
+  t.visits += g.sum.visits;
+  totals.set(host, t);
+}
+
+// Should one account's headline come from the counted request instead of the
+// census? Both cover the same sessions, and on an unsampled night they agree
+// exactly on every host. But Cloudflare samples them separately, and the census
+// includes every crawler session, so it can come back coarse while the counted
+// request is exact: on 2026-12-24 the census was 1-in-10 and
+// concordia.davidveksler.com was stored at 0 sessions beside 19+ referred ones
+// (31 on an exact re-read). A capped or empty `refs` cannot stand in for a total.
+export function countedIsFiner(censusRows, refRows) {
+  const censusInterval = weightedInterval(censusRows);
+  return censusInterval > RUM_MAX_SAMPLE_INTERVAL && refRows.length > 0 && refRows.length < RUM_ROW_LIMIT
+    && weightedInterval(refRows) < censusInterval;
+}
+
 // Pull the last-24h RUM rows from every account and merge by requestHost.
 // Returns { hosts, truncated, sampled, interval, degraded, browsers, segments }
 // (interval: the coarser of the two requests' weighted sample intervals, how
@@ -238,8 +258,11 @@ export async function pullTraffic(env, startISO, endISO, { retries = RUM_SAMPLIN
 
   const censusRows = [];
   const segments = [];
+  // Per account, Map<host, { views, visits }> of counted sessions as the census
+  // has them; which request supplies the headline is decided after request 2.
+  const censusCounted = census.accounts.map(() => new Map());
   const segmentKey = (d) => [d.requestHost, d.userAgentBrowser, d.browserVersion, d.userAgentOS].join("\u0000");
-  for (const acct of census.accounts) {
+  for (const [i, acct] of census.accounts.entries()) {
     const direct = new Map((acct.censusDirect ?? []).map((g) => [segmentKey(g.dimensions), g.sum.visits]));
     for (const g of acct.census ?? []) {
       // Aliases (e.g. an apex landing page) roll up into the site's primary host.
@@ -254,8 +277,7 @@ export async function pullTraffic(env, startISO, endISO, { retries = RUM_SAMPLIN
       if (isCurrent) censusRows.push(row);
       const rec = recFor(host);
       if (isCurrent && !directOnly) {
-        rec.views += g.count;
-        rec.visits += g.sum.visits;
+        addCounted(censusCounted[i], host, g);
       } else {
         rec.automatedViews += g.count;
         rec.automatedVisits += g.sum.visits;
@@ -263,8 +285,12 @@ export async function pullTraffic(env, startISO, endISO, { retries = RUM_SAMPLIN
     }
   }
   segments.sort((a, b) => b.visits - a.visits);
-  const clauses = countedBrowserClauses(current, censusRows);
-  if (!clauses.length) return { hosts, truncated, sampled, interval: census.interval, degraded: [], browsers, segments };
+  // The evidence's version strings are included because a sampled census misses
+  // the rarer ones, and a string missing here drops real sessions from request 2.
+  const evidenceRows = census.accounts.flatMap((acct) => (acct.evidence ?? []).map((g) => ({
+    browser: g.dimensions.userAgentBrowser, version: g.dimensions.browserVersion })));
+  // Never empty: `current` was built from these same evidence rows.
+  const clauses = countedBrowserClauses(current, [...censusRows, ...evidenceRows]);
 
   // 2. Referrers and landing pages, counted sessions only.
   const counted = await rumRequest(env, COUNTED_QUERY(CF_ACCOUNTS),
@@ -272,7 +298,22 @@ export async function pullTraffic(env, startISO, endISO, { retries = RUM_SAMPLIN
     (acct) => acct.refs ?? [], budget, backoffMs);
   sampled.push(...counted.sampled);
   noteTruncation(counted.accounts, ["refs", "pages"]);
-  for (const acct of counted.accounts) {
+  for (const [i, acct] of counted.accounts.entries()) {
+    // Headline sessions and views, from whichever request answered more finely.
+    const refRows = acct.refs ?? [];
+    let totals = censusCounted[i];
+    if (countedIsFiner(census.accounts[i].census ?? [], refRows)) {
+      totals = new Map();
+      for (const g of refRows) {
+        const host = HOST_ALIASES.get(g.dimensions.requestHost);
+        if (host) addCounted(totals, host, g);
+      }
+    }
+    for (const [host, t] of totals) {
+      const rec = recFor(host);
+      rec.views += t.views;
+      rec.visits += t.visits;
+    }
     // A session ("visit") is only counted on its first pageview, so navigation
     // within one hostname carries visits: 0 and contributes nothing here either
     // way. A hop between a site's own hostnames (landing page -> forum) does
