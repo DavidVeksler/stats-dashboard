@@ -355,7 +355,8 @@ const segmentSummary = (segments) =>
 // writes it the way runDaily would. Refuses a sampled answer like the nightly
 // pull does: Cloudflare serves exact RUM for roughly the last week and a
 // 1-in-10 sample after that, so older nights cannot be rebuilt and are left as
-// they are. Touches only RUM tables; zone, R2, forum and search rows stay.
+// they are. Touches only RUM tables, plus a zone
+// host's daily_traffic row when it is missing; R2, forum and search rows stay.
 async function backfillRum(env, date) {
   await ensureSchema(env);
   const run = await env.DB.prepare(`SELECT run_at FROM runs WHERE date=? AND ok=1 ORDER BY run_at DESC LIMIT 1`)
@@ -366,7 +367,18 @@ async function backfillRum(env, date) {
   // Unlike the nightly run, a repair never writes a sampled answer: it exists to
   // replace a bad night with an exact one, and a sampled re-read is no better.
   if (degraded.length || sampled.length) return { date, written: false, window: [since, until], degraded: [...sampled, ...degraded] };
-  const batches = await batchInChunks(env.DB, rumWriteStatements(env, date, hosts, browsers, interval));
+  // A night whose RUM answer was unusable has no zone daily_traffic row either (see
+  // rumEmpty). Fill it here, or writing the RUM rows makes this the latest date with
+  // the zone hosts at zero. Read before the write, so a failure leaves the night alone.
+  const zoneStmts = [];
+  for (const site of SITES.filter((s) => s.trafficSource === "zone")) {
+    const have = await env.DB.prepare(`SELECT date FROM daily_traffic WHERE date=? AND host=?`).bind(date, site.host).first();
+    if (have) continue;
+    const z = await pullZoneTraffic(env, site.zoneTag, site.host, since, until);
+    zoneStmts.push(env.DB.prepare(`INSERT OR IGNORE INTO daily_traffic (date,host,visits,views,bytes) VALUES (?,?,?,?,?)`)
+      .bind(date, site.host, z.visits, z.requests, z.bytes));
+  }
+  const batches = await batchInChunks(env.DB, [...zoneStmts, ...rumWriteStatements(env, date, hosts, browsers, interval)]);
   const counted = [...hosts.values()].reduce((sum, rec) => sum + rec.visits, 0);
   const automated = [...hosts.values()].reduce((sum, rec) => sum + rec.automatedVisits, 0);
   return { date, written: true, window: [since, until], counted, automated, batches, truncated, browsers, segments };
@@ -403,7 +415,11 @@ async function runDaily(env, now = new Date()) {
   // with zeros. Write no RUM rows and no daily_traffic row for the date (the page's
   // "latest" date is MAX(daily_traffic.date), so it keeps showing the last good night),
   // and keep the `rum sampled` note so the 17:00 retry cron still fires. ok stays 1.
-  const rumEmpty = !rumSkipped && rumSampled.some((r) => /no rows returned/.test(r));
+  // Same treatment when the direct or browser-evidence rows are missing: the counts are
+  // then misclassified, not coarse. 2026-12-25 was stored that way and showed
+  // freecapitalists.org at 13 sessions during a Reddit spike.
+  const rumEmpty = !rumSkipped
+    && rumSampled.some((r) => /no rows returned|direct sessions missing|browser evidence too thin/.test(r));
   if (rumEmpty) traffic.clear();
   // A sampled answer never replaces a finer one already stored for this date
   // (2026-11-25: the 17:00 retry, at interval 10000, overwrote a 13:00 pull whose
@@ -709,7 +725,7 @@ async function runDaily(env, now = new Date()) {
   const info = [
     ...(truncatedPairHosts.length
       ? [`gsc pairs truncated at ${QUERY_PAGE_ROW_LIMIT} (page shares incomplete): ${truncatedPairHosts.join(", ")}`] : []),
-    ...(rumSampled.length ? [`rum sampled by Cloudflare, rows ${rumEmpty ? "NOT written (empty answer, last good night kept)"
+    ...(rumSampled.length ? [`rum sampled by Cloudflare, rows ${rumEmpty ? "NOT written (unusable answer, last good night kept)"
       : rumKept ? "NOT written (coarser than the stored pull, which is kept)" : "written as returned"}: ${rumSampled.join("; ")}`.slice(0, 200)] : []),
     ...(rumTruncated.length ? [`rum rows truncated at ${RUM_ROW_LIMIT}: ${rumTruncated.join(", ")}`] : []),
     // Informational, not a failure: which direct-only desktop segments the
@@ -1005,7 +1021,7 @@ async function sendNtfy(env, traffic, totalVisits, gscOk, notes, summary, gscFai
   // way rather than let it read as a quiet day.
   const rumWarn = rumSkipped ? "\n⚠ RUM pull unusable; traffic not updated (retry: npm run refresh)"
     : rumKept ? "\n⚠ Cloudflare sampled this pull; the finer figures already stored for today are kept"
-    : rumSampled ? "\n⚠ Cloudflare sampled the RUM data; counts are coarse until the 17:00 retry (or npm run backfill:rum)" : "";
+    : rumSampled ? "\n⚠ Cloudflare sampled the RUM data; counts are coarse until the hourly repair gets an exact answer (or npm run backfill:rum)" : "";
   const body = `${headline}\n${top}${crawlers}${gscWarn}${rumWarn}${finding}`;
   try {
     await fetch(`https://ntfy.sh/${env.NTFY_TOPIC}`, {
@@ -1062,6 +1078,10 @@ async function runRetryIfSampled(env, now = new Date()) {
   const age = row ? now.getTime() - new Date(row.run_at).getTime() : Infinity;
   const sampled = row && /rum sampled/.test(row.note ?? "") && age <= RETRY_MAX_AGE_MS;
   if (!sampled) return { retried: false };
+  // The hourly repair may already have replaced today's rows with an exact read.
+  const repaired = await env.DB.prepare(`SELECT date FROM rum_repairs WHERE date=?`)
+    .bind(row.run_at.slice(0, 10)).first().catch(() => null);
+  if (repaired) return { retried: false };
   return { retried: true, result: await runDailyGuarded(env) };
 }
 
@@ -1070,9 +1090,12 @@ async function runRetryIfSampled(env, now = new Date()) {
 // days later (until it coarsens past roughly a week), so a night flagged `rum sampled`
 // is re-read by `backfillRum`, which refuses any answer that is still sampled. A night
 // leaves the queue only when a repair wrote it (`rum_repairs`), so one that is still
-// sampled is retried at the next 17:00 run until it ages out of the lookback. The
-// current date is skipped: the retry above has just pulled it. At most
+// sampled is retried at the next run until it ages out of the lookback. Runs hourly
+// (REPAIR_CRON) and includes today: 13:00 pulls came back sampled on most December
+// nights, and waiting for the next day's 17:00 run left the page wrong for over a day.
+// Off the top of the hour, clear of the 13:00 and 17:00 pulls. At most
 // REPAIR_MAX_NIGHTS per run keeps the subrequests bounded (2 to 5 per night).
+export const REPAIR_CRON = "37 * * * *";
 const REPAIR_LOOKBACK_DAYS = 6;
 const REPAIR_MAX_NIGHTS = 3;
 
@@ -1083,7 +1106,7 @@ async function repairSampledNights(env, now = new Date()) {
   const today = utcDate(now);
   const { results } = await env.DB.prepare(
     `SELECT DISTINCT date FROM runs
-       WHERE note LIKE '%rum sampled%' AND date >= ? AND date < ?
+       WHERE note LIKE '%rum sampled%' AND date >= ? AND date <= ?
          AND date NOT IN (SELECT date FROM rum_repairs)
        ORDER BY date DESC LIMIT ?`
   ).bind(addDays(today, -REPAIR_LOOKBACK_DAYS), today, REPAIR_MAX_NIGHTS).all();
@@ -2028,7 +2051,8 @@ export default {
   // replacement — it fetches from outside Cloudflare and POSTs the results to
   // /ingest-bing.
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(event.cron === RETRY_CRON ? runRetryCron(env) : runDailyGuarded(env));
+    ctx.waitUntil(event.cron === RETRY_CRON ? runRetryCron(env)
+      : event.cron === REPAIR_CRON ? repairSampledNights(env) : runDailyGuarded(env));
   },
 
   async fetch(request, env) {

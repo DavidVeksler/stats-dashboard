@@ -348,7 +348,12 @@ accounts** (`CF_ACCOUNTS`) to query. Each site maps a CF `host` (the Web Analyti
   (`RETRY_CRON`, `runRetryIfSampled` in `src/index.js`)** re-runs `runDailyGuarded` four hours later, and only
   when the newest `runs` row carries a `rum sampled` note from the last 12 hours; a healthy run, a thrown
   run or an older failure makes it a silent no-op (part 1a'' of `write-check.mjs`). Keep the string in
-  `wrangler.jsonc` identical to `RETRY_CRON`. **Automatic repair (2026-11-20):** the same
+  `wrangler.jsonc` identical to `RETRY_CRON`. **Hourly repair (2026-12-26):** `37 * * * *`
+  (`REPAIR_CRON`) runs `repairSampledNights` alone, **including today**, because most December 13:00 pulls were sampled and
+  the page stayed wrong until the next day's 17:00 run (freecapitalists.org read 13 sessions on 2026-12-25, against 75 on
+  the exact re-read). The 17:00 retry skips a day already repaired, and `backfillRum` fills a zone host's missing
+  `daily_traffic` row. A primary-account answer with `direct sessions missing` or `browser evidence too thin` is now treated
+  like an empty one (NOT written): it is misclassified, not coarse. **Automatic repair (2026-11-20):** the same
   17:00 cron then calls `repairSampledNights` (`src/index.js`): any night in the last 6 days whose `runs` note says
   `rum sampled` and that is not in `rum_repairs` is re-read through `backfillRum` (max 3 per run, today skipped). A night
   is marked repaired only when the re-read was exact and written; one still sampled is tried again next day until it ages

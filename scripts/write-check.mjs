@@ -259,10 +259,11 @@ const db = {
     stmt.bind = (...args) => { stmt.binds = args; return stmt; };
     // Reads: loadDashboard runs at the end of runDaily to pick the ntfy finding,
     // and an empty database is a valid answer for it.
-    stmt.all = async () => ({ results: sql.includes("rum_repairs") ? repairRows : [] });
+    stmt.all = async () => (allReads.push(stmt), { results: sql.includes("rum_repairs") ? repairRows : [] });
     // `latestRun` stands in for the newest runs row; null (no row) everywhere else.
     stmt.first = async () => (sql.includes("FROM runs") ? latestRun
-      : sql.includes("FROM daily_rum_sampling") ? storedSampling : null);
+      : sql.includes("FROM daily_rum_sampling") ? storedSampling
+      : sql.includes("FROM rum_repairs") ? repairRows[0] ?? null : null);
     stmt.run = async () => { ran.push(stmt); return { success: true }; };
     return stmt;
   },
@@ -271,6 +272,7 @@ const db = {
     return list.map(() => ({ success: true }));
   },
 };
+let allReads = [];
 let latestRun = null;
 // The sample interval already stored for the date (null = no RUM rows yet).
 let storedSampling = null;
@@ -674,7 +676,9 @@ const runBing = async (env) => {
     const blind = await run({ GSC_SA_KEY });
     rumNoDirect = false;
     check("missing direct sessions flag the night, so the repair cron re-reads it", blind.result.rumSampled.length > 0, true);
-    check("...without being mistaken for an empty answer", blind.result.rumEmpty ?? false, false);
+    // 2026-12-25: stored like this, freecapitalists.org read 13 sessions on a Reddit-spike day.
+    check("...and its misclassified rows are not written", blind.result.rumEmpty
+      && !blind.flat.some((s) => s.sql.startsWith("INSERT INTO daily_traffic") || s.sql.includes("INTO daily_rum_filter")), true);
 
     // 2026-11-25: a coarser retry must not overwrite the finer rows already stored.
     storedSampling = { sample_interval: 1 };
@@ -737,16 +741,17 @@ const runBing = async (env) => {
 // recent "rum sampled" one; every other state must be a no-op.
 {
   const { readFileSync } = await import("node:fs");
-  const { RETRY_CRON } = await import("../src/index.js");
+  const { RETRY_CRON, REPAIR_CRON } = await import("../src/index.js");
   const wrangler = readFileSync(new URL("../wrangler.jsonc", import.meta.url), "utf8");
   check("wrangler.jsonc schedules the retry cron", wrangler.includes(`"${RETRY_CRON}"`), true);
+  check("...and the hourly repair cron", wrangler.includes(`"${REPAIR_CRON}"`), true);
   check("...beside the nightly one", wrangler.includes('"0 13 * * *"'), true);
 
   const hoursAgo = (h) => new Date(Date.now() - h * 3600 * 1000).toISOString();
   const sampled = (h) => ({ run_at: hoursAgo(h), ok: 1,
     note: "rum sampled by Cloudflare, rows written as returned: 556c237b: sample interval 100.0" });
   const fire = async (cron, row) => {
-    seq = 0; batches = []; ran = []; fetchLog = [];
+    seq = 0; batches = []; ran = []; fetchLog = []; allReads = [];
     latestRun = row;
     let pending;
     await worker.scheduled({ cron }, { DB: db, REFRESH_KEY: "k", CF_API_TOKEN: "cf" },
@@ -773,6 +778,21 @@ const runBing = async (env) => {
     await fire(RETRY_CRON, healthy), true);
   check("...and marked repaired", ran.some((s) => s.sql.includes("INTO rum_repairs") && s.binds[0] === "2026-11-18"), true);
   check("...but the 13:00 cron does not repair", await fire("0 13 * * *", healthy) && !ran.some((s) => s.sql.includes("INTO rum_repairs")), true);
+  // Hourly, today included, so a bad 13:00 pull does not stand until the next day.
+  const today = new Date().toISOString().slice(0, 10);
+  repairRows = [];
+  check("the hourly cron does nothing when no night is flagged", await fire(REPAIR_CRON, sampled(1)), false);
+  repairRows = [{ date: today }];
+  check("the hourly cron rewrites a flagged night", await fire(REPAIR_CRON, sampled(1)), true);
+  check("...asking for today as well as earlier nights",
+    ran.concat(allReads).some((s) => /FROM runs/.test(s.sql) && /date <= \?/.test(s.sql) && s.binds[1] === today), true);
+  check("...and fills the zone host's missing traffic row",
+    batches.flat().some((s) => s.sql.startsWith("INSERT OR IGNORE INTO daily_traffic")
+      && SITES.find((site) => site.host === s.binds[1])?.trafficSource === "zone"), true);
+  check("...without running the whole nightly pull", ran.some((s) => s.sql.includes("INTO runs")), false);
+  await fire(RETRY_CRON, sampled(4));
+  check("the 17:00 cron does not re-pull a day already repaired", ran.some((s) => s.sql.includes("INTO runs")), false);
+  repairRows = [{ date: "2026-11-18" }];
   rumInterval = 100;
   const realTimeoutR = globalThis.setTimeout;
   globalThis.setTimeout = (fn) => realTimeoutR(fn, 0);

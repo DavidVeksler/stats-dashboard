@@ -34,8 +34,10 @@
   // The 17:00 UTC cron is a conditional retry (RETRY_CRON in src/index.js): it
   // re-runs the pull only when the latest run noted Cloudflare sampling the
   // RUM data (it was still written, coarse), and does nothing otherwise. Keep the two strings identical.
+  // The hourly cron (REPAIR_CRON) re-reads nights flagged sampled, today included,
+  // until Cloudflare gives an exact answer; with none flagged it is one D1 read.
   "triggers": {
-    "crons": ["0 13 * * *", "0 17 * * *"]
+    "crons": ["0 13 * * *", "0 17 * * *", "37 * * * *"]
   },
 
   // Serve the dashboard from the custom domain.
